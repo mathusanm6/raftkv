@@ -36,23 +36,44 @@ type ProposalManager struct {
 	applier  *Applier
 	eviction eviction.Policy
 
+	maxMemoryBytes int64
+	softLimitBytes int64
+
 	inFlightSetBytes atomic.Int64
 	evictionInFlight atomic.Bool
 	inFlightVictims  map[string]bool
 }
 
-// NewProposalManager creates a new ProposalManager.
+// NewProposalManager creates a new ProposalManager with the default cache.MaxMemoryBytes limit.
 func NewProposalManager(
 	node raft.Raft,
 	store *cache.Store,
 	applier *Applier,
 	policy eviction.Policy,
 ) *ProposalManager {
+	return NewProposalManagerWithLimit(node, store, applier, policy, cache.MaxMemoryBytes)
+}
+
+// NewProposalManagerWithLimit creates a new ProposalManager with a custom memory hard limit.
+// If maxMemoryBytes <= 0, cache.MaxMemoryBytes is used.
+func NewProposalManagerWithLimit(
+	node raft.Raft,
+	store *cache.Store,
+	applier *Applier,
+	policy eviction.Policy,
+	maxMemoryBytes int64,
+) *ProposalManager {
+	if maxMemoryBytes <= 0 {
+		maxMemoryBytes = cache.MaxMemoryBytes
+	}
+	softLimitBytes := (maxMemoryBytes * cache.SoftLimitPercent) / 100
 	return &ProposalManager{
 		node:            node,
 		store:           store,
 		applier:         applier,
 		eviction:        policy,
+		maxMemoryBytes:  maxMemoryBytes,
+		softLimitBytes:  softLimitBytes,
 		inFlightVictims: make(map[string]bool),
 	}
 }
@@ -81,12 +102,12 @@ func (pm *ProposalManager) ProposeSet(
 	// Hard limit check (100%): Check strictly BEFORE proposing
 	currentUsed := pm.store.MemoryTracker().TotalAccountedBytes()
 	inFlight := pm.inFlightSetBytes.Load()
-	if currentUsed+inFlight+entryBytes > cache.MaxMemoryBytes {
+	if currentUsed+inFlight+entryBytes > pm.maxMemoryBytes {
 		return ErrResourceExhausted
 	}
 
 	// Soft limit check (90%): Trigger asynchronous eviction batch if needed
-	if currentUsed+inFlight+entryBytes >= cache.SoftLimitBytes {
+	if currentUsed+inFlight+entryBytes >= pm.softLimitBytes {
 		pm.maybeTriggerEviction()
 	}
 
