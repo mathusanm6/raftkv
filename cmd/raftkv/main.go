@@ -9,9 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -72,21 +70,6 @@ func parsePeers(peersFlag string) (map[types.NodeID]raft.PeerConfig, map[types.N
 	return raftPeers, peerInfos
 }
 
-func offsetPort(addr string, offset int) string {
-	if offset == 0 {
-		return addr
-	}
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return addr
-	}
-	return net.JoinHostPort(host, strconv.Itoa(port+offset))
-}
-
 func parseGroups(groupsFlag string) []string {
 	var groups []string
 	for _, g := range strings.Split(groupsFlag, ",") {
@@ -106,7 +89,7 @@ func main() {
 		nodeIDStr    = flag.String("id", os.Getenv("POD_NAME"), "Node ID (defaults to POD_NAME env)")
 		peersFlag    = flag.String("peers", "", "Comma-separated peer specifications: id=raftAddr=clientAddr")
 		groupsFlag   = flag.String("groups", "shard-0,shard-1,shard-2", "Comma-separated Raft group IDs")
-		raftPort     = flag.Int("raft-port", 9001, "Base port for Raft peer communication (group i uses raft-port + i)")
+		raftPort     = flag.Int("raft-port", 9001, "Port for multiplexed Raft peer communication")
 		clientPort   = flag.Int("client-port", 9000, "Port for client gRPC requests")
 		httpPort     = flag.Int("http-port", 8080, "Port for HTTP management and metrics")
 		dataDir      = flag.String("data-dir", "/data", "Path to persistent volume data directory")
@@ -138,31 +121,45 @@ func main() {
 	resolver := &staticPeerResolver{peers: peerInfos}
 	gm := raftnode.NewGroupManager()
 
+	// 1. Unified Shared WAL (MultiGroupStorage)
+	walOpts := storage.DefaultSharedWALOptions()
+	walOpts.SyncOnAppend = *syncOnAppend
+	sharedWAL, err := storage.NewSharedWAL(storage.StorageConfig{
+		Dir: *dataDir,
+	}, walOpts, lg)
+	if err != nil {
+		log.Fatalf("Failed to initialize SharedWAL: %v", err)
+	}
+
+	// 2. Multiplexed Multi-Group Raft Transport (:9001)
+	isShutdown := &atomic.Bool{}
+	nm, err := raft.NewMultiGroupGRPCNetworkManager(
+		id,
+		fmt.Sprintf("0.0.0.0:%d", *raftPort),
+		raftPeers,
+		isShutdown,
+		lg,
+		raft.NewNoOpMetrics(),
+		raft.NewStandardClock(),
+		raft.DefaultGRPCNetworkManagerOptions(),
+	)
+	if err != nil {
+		log.Fatalf("Failed to initialize MultiGroupGRPCNetworkManager: %v", err)
+	}
+
+	// 3. Shared MultiRaftEngine (single 100 ms ticker + bounded worker pool)
+	engineOpts := raft.DefaultMultiRaftEngineOptions()
+	engineOpts.Logger = lg
+	engine := raft.NewMultiRaftEngine(engineOpts)
+
 	perGroupMaxMemory := cache.MaxMemoryBytes / int64(len(groupIDs))
 	perGroupItems := 102700 / len(groupIDs)
 	if perGroupItems < 1 {
 		perGroupItems = 1
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	for idx, groupID := range groupIDs {
-		groupDataDir := filepath.Join(*dataDir, groupID)
-		if len(groupIDs) == 1 && groupID == "default" {
-			groupDataDir = *dataDir
-		}
-
-		storageOpts := storage.DefaultFileStorageOptions()
-		storageOpts.SyncOnAppend = *syncOnAppend
-
-		st, err := storage.NewFileStorageWithOptions(storage.StorageConfig{
-			Dir: groupDataDir,
-		}, storageOpts, lg)
-		if err != nil {
-			log.Fatalf("Failed to initialize storage for group %s: %v", groupID, err)
-		}
-
+	for _, groupID := range groupIDs {
+		st := sharedWAL.ForGroup(groupID)
 		store := cache.NewStore()
 
 		var basePolicy eviction.Policy
@@ -178,17 +175,9 @@ func main() {
 		coldStartPolicy := eviction.NewColdStartWrapper(basePolicy, nil)
 		applier := raftnode.NewApplier(store, coldStartPolicy)
 
-		groupPeers := make(map[types.NodeID]raft.PeerConfig, len(raftPeers))
-		for pid, pcfg := range raftPeers {
-			groupPeers[pid] = raft.PeerConfig{
-				ID:      pcfg.ID,
-				Address: offsetPort(pcfg.Address, idx),
-			}
-		}
-
 		cfg := raft.Config{
 			ID:    id,
-			Peers: groupPeers,
+			Peers: raftPeers,
 			Options: raft.Options{
 				ElectionTickCount:           50,
 				HeartbeatTickCount:          5,
@@ -217,24 +206,16 @@ func main() {
 			log.Fatalf("Failed to build Raft node for group %s: %v", groupID, err)
 		}
 
-		nm, err := raft.NewGRPCNetworkManager(
-			id,
-			fmt.Sprintf("0.0.0.0:%d", *raftPort+idx),
-			groupPeers,
-			node,
-			&atomic.Bool{},
-			lg,
-			raft.NewNoOpMetrics(),
-			raft.NewStandardClock(),
-			raft.DefaultGRPCNetworkManagerOptions(),
-		)
-		if err != nil {
-			log.Fatalf("Failed to initialize GRPCNetworkManager for group %s: %v", groupID, err)
+		if err := nm.RegisterGroup(groupID, node); err != nil {
+			log.Fatalf("Failed to register group %s on transport: %v", groupID, err)
 		}
+		node.SetNetworkManager(nm.ForGroup(groupID))
 
-		node.SetNetworkManager(nm)
 		if err := node.Start(); err != nil {
 			log.Fatalf("Failed to start Raft node for group %s: %v", groupID, err)
+		}
+		if err := engine.RegisterGroup(groupID, node); err != nil {
+			log.Fatalf("Failed to register group %s on MultiRaftEngine: %v", groupID, err)
 		}
 
 		go func(n raft.Raft) {
@@ -292,21 +273,12 @@ func main() {
 		}
 	}
 
-	// Shared Background Raft Tick Loop (100 ms) across all groups
-	go func() {
-		ticker := time.NewTicker(raft.NominalTickInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				for _, g := range gm.Groups() {
-					g.Node.Tick(ctx)
-				}
-			}
-		}
-	}()
+	if err := nm.Start(); err != nil {
+		log.Fatalf("Failed to start MultiGroupGRPCNetworkManager: %v", err)
+	}
+	if err := engine.Start(); err != nil {
+		log.Fatalf("Failed to start MultiRaftEngine: %v", err)
+	}
 
 	// 6. Client gRPC Server (:9000)
 	grpcServer := grpc.NewServer()
@@ -349,6 +321,7 @@ func main() {
 	defer shutdownCancel()
 
 	_ = httpServer.Shutdown(shutdownCtx)
+	_ = engine.Stop(shutdownCtx)
 	for _, g := range gm.Groups() {
 		if g.AccessReplicator != nil {
 			g.AccessReplicator.Stop()
@@ -356,6 +329,9 @@ func main() {
 		g.Coalescer.Stop()
 		_ = g.Node.Stop(shutdownCtx)
 	}
+	isShutdown.Store(true)
+	_ = nm.Stop()
+	_ = sharedWAL.Close()
 
 	lg.Infow("Shutdown complete")
 }
