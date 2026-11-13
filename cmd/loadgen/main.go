@@ -25,6 +25,7 @@ func main() {
 		duration     = flag.Duration("duration", 60*time.Second, "Run duration (e.g. 60s, 5m, 15m)")
 		seed         = flag.Int64("seed", 133742, "RNG seed for Zipf generator")
 		outputCSV    = flag.String("output-csv", "", "Path to write CSV metrics log")
+		groupsFlag   = flag.String("groups", "shard-0,shard-1,shard-2", "Comma-separated Raft group IDs for System A Multi-Raft")
 	)
 	flag.Parse()
 
@@ -58,7 +59,13 @@ func main() {
 	if strings.ToLower(*system) == "b" || strings.ToLower(*system) == "shardedkv" {
 		cacheClient, err = client.NewShardedKVClient(grpcList)
 	} else {
-		cacheClient, err = client.NewRaftKVClient(grpcList, httpList)
+		var groupIDs []string
+		for _, g := range strings.Split(*groupsFlag, ",") {
+			if g = strings.TrimSpace(g); g != "" {
+				groupIDs = append(groupIDs, g)
+			}
+		}
+		cacheClient, err = client.NewMultiRaftKVClient(grpcList, httpList, groupIDs)
 	}
 	if err != nil {
 		log.Fatalf("Failed to initialize cache client: %v", err)

@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -70,11 +72,41 @@ func parsePeers(peersFlag string) (map[types.NodeID]raft.PeerConfig, map[types.N
 	return raftPeers, peerInfos
 }
 
+func offsetPort(addr string, offset int) string {
+	if offset == 0 {
+		return addr
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return addr
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port+offset))
+}
+
+func parseGroups(groupsFlag string) []string {
+	var groups []string
+	for _, g := range strings.Split(groupsFlag, ",") {
+		g = strings.TrimSpace(g)
+		if g != "" {
+			groups = append(groups, g)
+		}
+	}
+	if len(groups) == 0 {
+		return []string{"default"}
+	}
+	return groups
+}
+
 func main() {
 	var (
 		nodeIDStr    = flag.String("id", os.Getenv("POD_NAME"), "Node ID (defaults to POD_NAME env)")
 		peersFlag    = flag.String("peers", "", "Comma-separated peer specifications: id=raftAddr=clientAddr")
-		raftPort     = flag.Int("raft-port", 9001, "Port for Raft peer communication")
+		groupsFlag   = flag.String("groups", "shard-0,shard-1,shard-2", "Comma-separated Raft group IDs")
+		raftPort     = flag.Int("raft-port", 9001, "Base port for Raft peer communication (group i uses raft-port + i)")
 		clientPort   = flag.Int("client-port", 9000, "Port for client gRPC requests")
 		httpPort     = flag.Int("http-port", 8080, "Port for HTTP management and metrics")
 		dataDir      = flag.String("data-dir", "/data", "Path to persistent volume data directory")
@@ -89,9 +121,10 @@ func main() {
 		*nodeIDStr = "raftkv-0"
 	}
 	id := types.NodeID(*nodeIDStr)
+	groupIDs := parseGroups(*groupsFlag)
 
 	lg := logger.NewStdLogger(*logLevel)
-	lg.Infow("Starting raftkv node", "nodeID", id, "policy", *policyName, "replicateAccess", *replicate)
+	lg.Infow("Starting raftkv node", "nodeID", id, "groups", groupIDs, "policy", *policyName, "replicateAccess", *replicate)
 
 	raftPeers, peerInfos := parsePeers(*peersFlag)
 	if len(raftPeers) == 0 {
@@ -103,91 +136,163 @@ func main() {
 	}
 
 	resolver := &staticPeerResolver{peers: peerInfos}
+	gm := raftnode.NewGroupManager()
 
-	// 1. Storage setup
-	storageOpts := storage.DefaultFileStorageOptions()
-	storageOpts.SyncOnAppend = *syncOnAppend
-
-	st, err := storage.NewFileStorageWithOptions(storage.StorageConfig{
-		Dir: *dataDir,
-	}, storageOpts, lg)
-	if err != nil {
-		log.Fatalf("Failed to initialize storage: %v", err)
+	perGroupMaxMemory := cache.MaxMemoryBytes / int64(len(groupIDs))
+	perGroupItems := 102700 / len(groupIDs)
+	if perGroupItems < 1 {
+		perGroupItems = 1
 	}
 
-	// 2. Cache Store and Eviction Policy setup
-	store := cache.NewStore()
-
-	var basePolicy eviction.Policy
-	switch strings.ToLower(*policyName) {
-	case "lru":
-		basePolicy = eviction.NewLRU()
-	case "lfu":
-		basePolicy = eviction.NewLFU()
-	default:
-		// Capacity for 64 MiB accounting is approx 102,700 items
-		basePolicy = eviction.NewWTinyLFU(102700)
-	}
-
-	coldStartPolicy := eviction.NewColdStartWrapper(basePolicy, nil)
-	applier := raftnode.NewApplier(store, coldStartPolicy)
-
-	// 3. Raft Node Configuration
-	cfg := raft.Config{
-		ID:    id,
-		Peers: raftPeers,
-		Options: raft.Options{
-			ElectionTickCount:           50,
-			HeartbeatTickCount:          5,
-			ElectionRandomizationFactor: 2.0,
-			MaxLogEntriesPerRequest:     100,
-			SnapshotThreshold:           100000,
-			LogCompactionMinEntries:     200,
-		},
-		FeatureFlags: raft.FeatureFlags{
-			EnableLeaderLease: false,
-			EnablePreVote:     false,
-		},
-		TuningParams: raft.TuningParams{
-			MaxApplyBatchSize:    64,
-			MaxSnapshotChunkSize: 4 << 20, // 4 MiB chunks
-		},
-	}
-
-	node, err := raft.NewRaftBuilder().
-		WithConfig(cfg).
-		WithStorage(st).
-		WithApplier(applier).
-		WithLogger(lg).
-		Build()
-	if err != nil {
-		log.Fatalf("Failed to build Raft node: %v", err)
-	}
-
-	nm, err := raft.NewGRPCNetworkManager(
-		id,
-		fmt.Sprintf("0.0.0.0:%d", *raftPort),
-		raftPeers,
-		node,
-		&atomic.Bool{},
-		lg,
-		raft.NewNoOpMetrics(),
-		raft.NewStandardClock(),
-		raft.DefaultGRPCNetworkManagerOptions(),
-	)
-	if err != nil {
-		log.Fatalf("Failed to initialize GRPCNetworkManager: %v", err)
-	}
-
-	node.SetNetworkManager(nm)
-	if err := node.Start(); err != nil {
-		log.Fatalf("Failed to start Raft node: %v", err)
-	}
-
-	// 4. Background Raft Tick Loop (100 ms) and ApplyChannel drain
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	for idx, groupID := range groupIDs {
+		groupDataDir := filepath.Join(*dataDir, groupID)
+		if len(groupIDs) == 1 && groupID == "default" {
+			groupDataDir = *dataDir
+		}
+
+		storageOpts := storage.DefaultFileStorageOptions()
+		storageOpts.SyncOnAppend = *syncOnAppend
+
+		st, err := storage.NewFileStorageWithOptions(storage.StorageConfig{
+			Dir: groupDataDir,
+		}, storageOpts, lg)
+		if err != nil {
+			log.Fatalf("Failed to initialize storage for group %s: %v", groupID, err)
+		}
+
+		store := cache.NewStore()
+
+		var basePolicy eviction.Policy
+		switch strings.ToLower(*policyName) {
+		case "lru":
+			basePolicy = eviction.NewLRU()
+		case "lfu":
+			basePolicy = eviction.NewLFU()
+		default:
+			basePolicy = eviction.NewWTinyLFU(perGroupItems)
+		}
+
+		coldStartPolicy := eviction.NewColdStartWrapper(basePolicy, nil)
+		applier := raftnode.NewApplier(store, coldStartPolicy)
+
+		groupPeers := make(map[types.NodeID]raft.PeerConfig, len(raftPeers))
+		for pid, pcfg := range raftPeers {
+			groupPeers[pid] = raft.PeerConfig{
+				ID:      pcfg.ID,
+				Address: offsetPort(pcfg.Address, idx),
+			}
+		}
+
+		cfg := raft.Config{
+			ID:    id,
+			Peers: groupPeers,
+			Options: raft.Options{
+				ElectionTickCount:           50,
+				HeartbeatTickCount:          5,
+				ElectionRandomizationFactor: 2.0,
+				MaxLogEntriesPerRequest:     100,
+				SnapshotThreshold:           100000,
+				LogCompactionMinEntries:     200,
+			},
+			FeatureFlags: raft.FeatureFlags{
+				EnableLeaderLease: false,
+				EnablePreVote:     false,
+			},
+			TuningParams: raft.TuningParams{
+				MaxApplyBatchSize:    64,
+				MaxSnapshotChunkSize: 4 << 20, // 4 MiB chunks
+			},
+		}
+
+		node, err := raft.NewRaftBuilder().
+			WithConfig(cfg).
+			WithStorage(st).
+			WithApplier(applier).
+			WithLogger(lg).
+			Build()
+		if err != nil {
+			log.Fatalf("Failed to build Raft node for group %s: %v", groupID, err)
+		}
+
+		nm, err := raft.NewGRPCNetworkManager(
+			id,
+			fmt.Sprintf("0.0.0.0:%d", *raftPort+idx),
+			groupPeers,
+			node,
+			&atomic.Bool{},
+			lg,
+			raft.NewNoOpMetrics(),
+			raft.NewStandardClock(),
+			raft.DefaultGRPCNetworkManagerOptions(),
+		)
+		if err != nil {
+			log.Fatalf("Failed to initialize GRPCNetworkManager for group %s: %v", groupID, err)
+		}
+
+		node.SetNetworkManager(nm)
+		if err := node.Start(); err != nil {
+			log.Fatalf("Failed to start Raft node for group %s: %v", groupID, err)
+		}
+
+		go func(n raft.Raft) {
+			for range n.ApplyChannel() {
+			}
+		}(node)
+
+		var accessRecorder raftnode.AccessRecorder = coldStartPolicy
+		var accessReplicator *raftnode.AccessReplicator
+		if *replicate {
+			accessReplicator = raftnode.NewAccessReplicator(node)
+			accessRecorder = accessReplicator
+			go accessReplicator.Run()
+		}
+
+		readCoalescer := raftnode.NewReadIndexCoalescer(node, store, accessRecorder)
+		proposer := raftnode.NewProposalManagerWithLimit(node, store, applier, coldStartPolicy, perGroupMaxMemory)
+
+		go func(gid string, n raft.Raft, s *cache.Store, cs *eviction.ColdStartWrapper, ar *raftnode.AccessReplicator, ap *raftnode.Applier, rc *raftnode.ReadIndexCoalescer) {
+			for leaderID := range n.LeaderChangeChannel() {
+				if leaderID == id && ar != nil {
+					lg.Infow("Became leader, keeping replicated popularity data", "nodeID", id, "groupID", gid)
+				} else if leaderID == id {
+					lg.Infow("Became leader, initializing cold-start warmup", "nodeID", id, "groupID", gid)
+					entries := s.Entries()
+					sort.Slice(entries, func(i, j int) bool {
+						return entries[i].ApplyIndex < entries[j].ApplyIndex
+					})
+					keys := make([]string, len(entries))
+					for i, e := range entries {
+						keys[i] = e.Key
+					}
+					cs.StartColdStart(keys)
+				} else {
+					if ar != nil {
+						ar.Discard()
+					}
+					ap.AbortWaiters(raftnode.ErrNotLeader)
+					rc.AbortAll(raftnode.ErrNotLeader)
+				}
+			}
+		}(groupID, node, store, coldStartPolicy, accessReplicator, applier, readCoalescer)
+
+		if err := gm.Register(&raftnode.GroupContext{
+			GroupID:          groupID,
+			Node:             node,
+			Store:            store,
+			Applier:          applier,
+			Eviction:         coldStartPolicy,
+			Coalescer:        readCoalescer,
+			Proposer:         proposer,
+			AccessReplicator: accessReplicator,
+		}); err != nil {
+			log.Fatalf("Failed to register group %s: %v", groupID, err)
+		}
+	}
+
+	// Shared Background Raft Tick Loop (100 ms) across all groups
 	go func() {
 		ticker := time.NewTicker(raft.NominalTickInterval)
 		defer ticker.Stop()
@@ -196,60 +301,16 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				node.Tick(ctx)
-			}
-		}
-	}()
-
-	go func() {
-		// Keep ApplyChannel drained per design doc §2.1
-		for range node.ApplyChannel() {
-		}
-	}()
-
-	// v2 (design doc §7.6): hits go through the log to every replica's policy.
-	// v1: hits update only the leader's policy, which is rebuilt on promotion.
-	var accessRecorder raftnode.AccessRecorder = coldStartPolicy
-	var accessReplicator *raftnode.AccessReplicator
-	if *replicate {
-		accessReplicator = raftnode.NewAccessReplicator(node)
-		accessRecorder = accessReplicator
-		go accessReplicator.Run()
-	}
-
-	readCoalescer := raftnode.NewReadIndexCoalescer(node, store, accessRecorder)
-	proposer := raftnode.NewProposalManager(node, store, applier, coldStartPolicy)
-
-	// 5. Monitor Leadership Changes
-	go func() {
-		for leaderID := range node.LeaderChangeChannel() {
-			if leaderID == id && accessReplicator != nil {
-				lg.Infow("Became leader, keeping replicated popularity data", "nodeID", id)
-			} else if leaderID == id {
-				lg.Infow("Became leader, initializing cold-start warmup", "nodeID", id)
-				entries := store.Entries()
-				sort.Slice(entries, func(i, j int) bool {
-					return entries[i].ApplyIndex < entries[j].ApplyIndex
-				})
-				keys := make([]string, len(entries))
-				for i, e := range entries {
-					keys[i] = e.Key
+				for _, g := range gm.Groups() {
+					g.Node.Tick(ctx)
 				}
-				coldStartPolicy.StartColdStart(keys)
-			} else {
-				// Leadership lost: abort waiters
-				if accessReplicator != nil {
-					accessReplicator.Discard()
-				}
-				applier.AbortWaiters(raftnode.ErrNotLeader)
-				readCoalescer.AbortAll(raftnode.ErrNotLeader)
 			}
 		}
 	}()
 
 	// 6. Client gRPC Server (:9000)
 	grpcServer := grpc.NewServer()
-	raftKVService := server.NewGRPCServer(node, readCoalescer, proposer, resolver)
+	raftKVService := server.NewMultiGroupGRPCServer(gm, resolver)
 	raftkvv1.RegisterRaftKVServer(grpcServer, raftKVService)
 
 	grpcListener, err := net.Listen("tcp", fmt.Sprintf(":%d", *clientPort))
@@ -263,7 +324,7 @@ func main() {
 	}()
 
 	// 7. Management HTTP Server (:8080)
-	httpService := server.NewHTTPServer(node, store, coldStartPolicy, resolver)
+	httpService := server.NewMultiGroupHTTPServer(string(id), gm, resolver)
 	httpServer := &http.Server{
 		Addr:    fmt.Sprintf(":%d", *httpPort),
 		Handler: httpService.Handler(),
@@ -274,7 +335,7 @@ func main() {
 		}
 	}()
 
-	lg.Infow("raftkv servers running", "grpcPort", *clientPort, "httpPort", *httpPort, "raftPort", *raftPort)
+	lg.Infow("raftkv servers running", "grpcPort", *clientPort, "httpPort", *httpPort, "raftBasePort", *raftPort, "groups", groupIDs)
 
 	// 8. Graceful Shutdown on SIGTERM
 	stopCh := make(chan os.Signal, 1)
@@ -288,11 +349,13 @@ func main() {
 	defer shutdownCancel()
 
 	_ = httpServer.Shutdown(shutdownCtx)
-	if accessReplicator != nil {
-		accessReplicator.Stop()
+	for _, g := range gm.Groups() {
+		if g.AccessReplicator != nil {
+			g.AccessReplicator.Stop()
+		}
+		g.Coalescer.Stop()
+		_ = g.Node.Stop(shutdownCtx)
 	}
-	readCoalescer.Stop()
-	_ = node.Stop(shutdownCtx)
 
 	lg.Infow("Shutdown complete")
 }
