@@ -1,0 +1,17 @@
+{
+  "system": "c",
+  "policy": "wtinylfu",
+  "rate": 500,
+  "killed_target": "multiraftkv-1",
+  "hr_base": 0.2548,
+  "q_base": 317.06,
+  "q_extra": 589.6,
+  "q_extra_300": 786.5,
+  "recovery_time_sec": 23,
+  "dip_hr10": 0.1218,
+  "dip_raw": 0.1778,
+  "peak_pg_qps": 409,
+  "total_stale_reads": 0,
+  "stale_reads_in_window": 0,
+  "stale_reads_after_ack": 0
+}

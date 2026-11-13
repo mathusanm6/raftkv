@@ -58,21 +58,21 @@ Each trial uses a **20-minute (1200 s) warm-up** so W-TinyLFU frequency sketches
 * **`t = 0` (`1320s`):** Forced pod kill (`kubectl delete pod <target> --force --grace-period=0`) — active leader for RaftKV, `shardedkv-0` for ShardedKV.
 * **`t = 0..300s` (300 s):** Post-crash observation window measuring cumulative extra PostgreSQL queries above baseline ($Q_{extra\_300} = \sum_{t=0}^{300} (Q(t) - Q_{base})$).
 
-### 3-Way Comparison: RaftKV v1 vs. RaftKV v2 vs. ShardedKV
+### 4-Way Comparison: RaftKV v1 vs. RaftKV v2 vs. ShardedKV vs. MultiRaftKV (System C)
 
-| Metric | RaftKV v1 (policy reset) | RaftKV v2 (replicated counters) | ShardedKV (1 shard killed) |
-| :--- | :---: | :---: | :---: |
-| **Cluster Topology** | 3 nodes (1 Raft group) | 3 nodes (1 Raft group) | 3 nodes (3 independent shards) |
-| **Eviction State on Promotion** | Reset (`ColdStartWrapper`) | Replicated (`ACCESS` 1 s batch) | N/A (restarted shard is empty) |
-| **Killed Target** | `raftkv-2` (leader) | `raftkv-1` (leader) | `shardedkv-0` (1/3 keys) |
-| **Baseline PostgreSQL QPS ($Q_{base}$)** | 286/s | 282/s | **241/s** |
-| **Baseline Hit Ratio ($HR_{base}$)** | 0.328 | 0.353 | 0.318 |
-| **Peak PostgreSQL QPS** | 413/s | 454/s | **291/s** |
-| **Lowest `HR10` (`10s` moving avg)** | 0.022 | 0.139 | **0.254** |
-| **Extra Queries, Election (`t = 0–12s`)** | 784 | 775 | **205** |
-| **Mean Excess QPS (`t = 30–300s`)** | +18.7/s | **+10.5/s** (−44%) | **+8.6/s** |
-| **$Q_{extra\_300}$ (`t = 0–300s` total)** | 5,973 | **3,514** (−41%) | **2,871** |
-| **Stale Reads (`in-window / after-ack`)** | 2 (total) | **0 / 0** | **0 / 0** |
+| Metric | RaftKV v1 (policy reset) | RaftKV v2 (replicated counters) | ShardedKV (1 shard killed) | MultiRaftKV (3 groups × 3 nodes) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Cluster Topology** | 3 nodes (1 Raft group) | 3 nodes (1 Raft group) | 3 nodes (3 independent shards) | 3 nodes (3 Raft groups, RF=3) |
+| **Eviction State on Promotion** | Reset (`ColdStartWrapper`) | Replicated (`ACCESS` 1 s batch) | N/A (restarted shard is empty) | Replicated (`ACCESS` 1 s batch) |
+| **Killed Target** | `raftkv-2` (leader) | `raftkv-1` (leader) | `shardedkv-0` (1/3 keys) | `multiraftkv-1` (leader) |
+| **Baseline PostgreSQL QPS ($Q_{base}$)** | 286/s | 282/s | **241/s** | 317/s |
+| **Baseline Hit Ratio ($HR_{base}$)** | 0.328 | 0.353 | 0.318 | 0.255 |
+| **Peak PostgreSQL QPS** | 413/s | 454/s | **291/s** | 409/s |
+| **Lowest `HR10` (`10s` moving avg)** | 0.022 | 0.139 | **0.254** | 0.133 |
+| **Extra Queries, Election (`t = 0–12s`)** | 784 | 775 | **205** | 476 (−39% vs v2) |
+| **Mean Excess QPS (`t = 30–300s`)** | +18.7/s | +10.5/s (−44%) | +8.6/s | **+0.8/s** |
+| **$Q_{extra\_300}$ (`t = 0–300s` total)** | 5,973 | 3,514 (−41%) | 2,871 | **786** (−78% vs v2) |
+| **Stale Reads (`in-window / after-ack`)** | 2 (total) | **0 / 0** | **0 / 0** | **0 / 0** |
 
 ### Findings
 
@@ -84,11 +84,12 @@ Each trial uses a **20-minute (1200 s) warm-up** so W-TinyLFU frequency sketches
    * Batching leader cache hits into 1 s `ACCESS` Raft log entries (~6% extra log bytes) keeps every follower's frequency sketch and SLRU segments identical to the leader's.
    * On promotion, the new leader keeps its W-TinyLFU state: post-election excess dropped from **+18.7/s to +10.5/s (−44%)**, and $Q_{extra\_300}$ fell from **5,973 to 3,514**.
    * Election cost (`t = 0–12s`) remained unchanged (**775** vs. **784** extra queries), as it is governed by Raft election timers (`5–9s` outage), not eviction policy.
-3. **ShardedKV still wins in both steady state and failover:**
-   * **Steady state:** ShardedKV sends **~40 fewer queries/s** to PostgreSQL (`241/s` vs. `282–286/s`) because partitioning across 3 nodes gives 3× the unique cache capacity of a 3-replica Raft group.
-   * **Failover:** Killing one shard loses only 1/3 of cached keys with zero election stall, peaking at **291/s** (vs. **413–454/s** in RaftKV) and accumulating **2,871** extra queries over 300 s (vs. **3,514** in RaftKV v2).
+3. **MultiRaftKV (System C) delivers the lowest failover cost (`Q_extra_300 = 786`, −78% vs. v2, −73% vs. ShardedKV):**
+   * **Election isolation (`t = 0–12s`):** Extra PostgreSQL queries during election dropped from **775** (v2) to **476** (−39%), as unaffected Raft groups keep serving without stalling.
+   * **Near-zero post-election tail (`+0.8/s` over `t = 30–300s`):** Surviving followers retain both cached keys and replicated W-TinyLFU state, bringing post-election PostgreSQL load back to baseline immediately (`Q_extra_300 = 786` vs. `2,871` in ShardedKV).
+   * **Steady-state capacity trade-off (3 nodes, RF=3):** Because all 3 groups replicate across the same 3 nodes (and each group reserves its own 4,096-slot tombstone ring), baseline hit ratio is `0.255` (`317/s` PG QPS) vs. `0.353` (`282/s`) in single-group v2 and `0.318` (`241/s`) in ShardedKV. Scaling beyond 3 nodes ($N > \text{RF}$) is needed to unlock capacity scaling alongside warm failover.
 4. **Stale reads:**
-   * v1 recorded 2 stale reads at `t = +11s` (the first second the new leader served reads, while failed `DELETE` invalidations from the election window were still queued for client retry). v2 and ShardedKV recorded `0 / 0`.
+   * v1 recorded 2 stale reads at `t = +11s` (the first second the new leader served reads, while failed `DELETE` invalidations from the election window were still queued for client retry). v2, ShardedKV, and MultiRaftKV all recorded `0 / 0`.
 
 ---
 
@@ -98,15 +99,9 @@ Each trial uses a **20-minute (1200 s) warm-up** so W-TinyLFU frequency sketches
 * **Same-day A/B & No-Failure Controls:** Run `-replicate-access=false` vs. `true` back-to-back on the fixed harness clock, plus no-failure control trials to separate workload drift from post-crash excess (`docs/improvement_doc.md` §7).
 * **GKE Production Campaign:** Execute repeated trials ($n = 20$) across dedicated GKE node pools (`pool-cache`: 3 × `e2-standard-4`, `pool-db`: 1 × `e2-standard-4`, `pool-loadgen`: 1 × `e2-standard-8`) per `docs/benchmark_plan.md`.
 
-### 2. Multi-Raft Architecture (Combining Capacity + Warm Failover)
-Full-cluster Raft replication trades away 2/3 of cache capacity and stalls 100% of reads during leader election. **Multi-Raft** (sharding the keyspace across multiple per-shard Raft groups) combines both advantages:
-* Partition capacity scales with node count, and a node failure triggers an election on only $1/N$ of the keyspace while surviving followers in that shard preserve both cached keys and replicated W-TinyLFU state.
-
-### 3. Upstream Changes Required in `github.com/jathurchan/raft`
-To support a high-performance Multi-Raft architecture cleanly without running redundant resources, the following upstream additions are required in the underlying Raft library:
-1. **Multi-Group Transport Multiplexing:** Currently, the transport layer binds to a single consensus instance. Multi-Raft requires multiplexing RPCs (`AppendEntries`, `RequestVote`) for multiple Raft groups over a single gRPC connection with a `group_id` header.
-2. **Unified WAL and Storage Engine:** Running separate file handles and fsync loops per Raft group on the same physical disk causes I/O thrashing. A shared append-only log engine that groups multiple raft log flushes into a single `fsync` call is needed.
-3. **Shared Event Loop / Election Ticker:** Instead of each Raft group running independent background tickers, a shared tick manager is needed to prevent timer and goroutine exhaustion as shard count grows.
+### 2. Multi-Raft Architecture (Implemented as System C)
+Multi-Raft (sharding the keyspace across 3 per-shard Raft groups using `pkg/hashring` and `github.com/jathurchan/raft`'s `SharedWAL`, `MultiGroupNetworkManager`, and `MultiRaftEngine`) is implemented as **System C** (`multiraftkv`); see [`docs/multi_raft_design_doc.md`](docs/multi_raft_design_doc.md).
+* Next step for Multi-Raft: scale cluster size beyond the replication factor ($N > 3$, RF=3) with preferred leadership pinning (`1` group leader per node) and per-group tombstone ring sizing to match ShardedKV's steady-state capacity while keeping MultiRaftKV's warm failover.
 
 ---
 
