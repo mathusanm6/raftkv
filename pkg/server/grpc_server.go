@@ -22,29 +22,45 @@ type PeerResolver interface {
 type GRPCServer struct {
 	raftkvv1.UnimplementedRaftKVServer
 
-	node     raft.Raft
-	coalesce *raftnode.ReadIndexCoalescer
-	proposer *raftnode.ProposalManager
-	peers    PeerResolver
+	groups *raftnode.GroupManager
+	peers  PeerResolver
 }
 
-// NewGRPCServer creates a new GRPCServer instance.
+// NewGRPCServer creates a single-group GRPCServer instance.
 func NewGRPCServer(
 	node raft.Raft,
 	coalesce *raftnode.ReadIndexCoalescer,
 	proposer *raftnode.ProposalManager,
 	peers PeerResolver,
 ) *GRPCServer {
+	gm := raftnode.NewGroupManager()
+	_ = gm.Register(&raftnode.GroupContext{
+		GroupID:   "default",
+		Node:      node,
+		Coalescer: coalesce,
+		Proposer:  proposer,
+	})
+	return NewMultiGroupGRPCServer(gm, peers)
+}
+
+// NewMultiGroupGRPCServer creates a Multi-Raft GRPCServer dispatching by group_id.
+func NewMultiGroupGRPCServer(groups *raftnode.GroupManager, peers PeerResolver) *GRPCServer {
 	return &GRPCServer{
-		node:     node,
-		coalesce: coalesce,
-		proposer: proposer,
-		peers:    peers,
+		groups: groups,
+		peers:  peers,
 	}
 }
 
-func (s *GRPCServer) checkLeader() error {
-	statusObj := s.node.Status()
+func (s *GRPCServer) resolveGroup(groupID string) (*raftnode.GroupContext, error) {
+	g, ok := s.groups.Get(groupID)
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "unknown or missing group_id: %q", groupID)
+	}
+	return g, nil
+}
+
+func (s *GRPCServer) checkLeader(g *raftnode.GroupContext) error {
+	statusObj := g.Node.Status()
 	if statusObj.Role != types.RoleLeader {
 		leaderID := string(statusObj.LeaderID)
 		var leaderAddr string
@@ -56,6 +72,7 @@ func (s *GRPCServer) checkLeader() error {
 		stWithDetails, err := st.WithDetails(&raftkvv1.LeaderHint{
 			LeaderId:      leaderID,
 			LeaderAddress: leaderAddr,
+			GroupId:       g.GroupID,
 		})
 		if err == nil {
 			return stWithDetails.Err()
@@ -71,13 +88,18 @@ func (s *GRPCServer) Get(ctx context.Context, req *raftkvv1.GetRequest) (*raftkv
 		return nil, status.Error(codes.InvalidArgument, "key exceeds maximum size of 64 bytes")
 	}
 
-	if err := s.checkLeader(); err != nil {
+	g, err := s.resolveGroup(req.GroupId)
+	if err != nil {
 		return nil, err
 	}
 
-	val, ver, found, err := s.coalesce.Read(ctx, req.Key)
+	if err := s.checkLeader(g); err != nil {
+		return nil, err
+	}
+
+	val, ver, found, err := g.Coalescer.Read(ctx, req.Key)
 	if err != nil {
-		return nil, s.mapError(err)
+		return nil, s.mapError(g, err)
 	}
 
 	return &raftkvv1.GetResponse{
@@ -96,13 +118,18 @@ func (s *GRPCServer) Set(ctx context.Context, req *raftkvv1.SetRequest) (*raftkv
 		return nil, status.Error(codes.InvalidArgument, "value exceeds maximum size of 512 bytes")
 	}
 
-	if err := s.checkLeader(); err != nil {
+	g, err := s.resolveGroup(req.GroupId)
+	if err != nil {
 		return nil, err
 	}
 
-	err := s.proposer.ProposeSet(ctx, req.Key, req.Value, req.Version)
+	if err := s.checkLeader(g); err != nil {
+		return nil, err
+	}
+
+	err = g.Proposer.ProposeSet(ctx, req.Key, req.Value, req.Version)
 	if err != nil {
-		return nil, s.mapError(err)
+		return nil, s.mapError(g, err)
 	}
 
 	return &raftkvv1.SetResponse{}, nil
@@ -114,19 +141,24 @@ func (s *GRPCServer) Delete(ctx context.Context, req *raftkvv1.DeleteRequest) (*
 		return nil, status.Error(codes.InvalidArgument, "key exceeds maximum size of 64 bytes")
 	}
 
-	if err := s.checkLeader(); err != nil {
+	g, err := s.resolveGroup(req.GroupId)
+	if err != nil {
 		return nil, err
 	}
 
-	err := s.proposer.ProposeDelete(ctx, req.Key, req.Version)
+	if err := s.checkLeader(g); err != nil {
+		return nil, err
+	}
+
+	err = g.Proposer.ProposeDelete(ctx, req.Key, req.Version)
 	if err != nil {
-		return nil, s.mapError(err)
+		return nil, s.mapError(g, err)
 	}
 
 	return &raftkvv1.DeleteResponse{}, nil
 }
 
-func (s *GRPCServer) mapError(err error) error {
+func (s *GRPCServer) mapError(g *raftnode.GroupContext, err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return status.Error(codes.DeadlineExceeded, "deadline exceeded")
 	}
@@ -137,7 +169,7 @@ func (s *GRPCServer) mapError(err error) error {
 		return status.Error(codes.ResourceExhausted, "cache memory hard limit reached")
 	}
 	if errors.Is(err, raftnode.ErrNotLeader) {
-		return s.checkLeader()
+		return s.checkLeader(g)
 	}
 	if errors.Is(err, raftnode.ErrUnavailable) || errors.Is(err, raft.ErrUnavailable) {
 		return status.Error(codes.Unavailable, "leader election in progress or term not ready")

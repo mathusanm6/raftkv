@@ -256,3 +256,90 @@ func TestHTTPServerEndpoints(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
 }
+
+func TestMultiGroupGRPCAndHTTPServer(t *testing.T) {
+	gm := raftnode.NewGroupManager()
+
+	makeGroup := func(id string, isLeader bool, leaderID types.NodeID) *raftnode.GroupContext {
+		store := cache.NewStore()
+		lru := eviction.NewLRU()
+		applier := raftnode.NewApplier(store, lru)
+		node := &mockRaft{
+			isLeader: isLeader,
+			term:     3,
+			leaderID: leaderID,
+			applier:  applier,
+		}
+		return &raftnode.GroupContext{
+			GroupID:   id,
+			Node:      node,
+			Store:     store,
+			Applier:   applier,
+			Eviction:  lru,
+			Coalescer: raftnode.NewReadIndexCoalescer(node, store, lru),
+			Proposer:  raftnode.NewProposalManager(node, store, applier, lru),
+		}
+	}
+
+	require.NoError(t, gm.Register(makeGroup("shard-0", true, "node-0")))
+	require.NoError(t, gm.Register(makeGroup("shard-1", false, "node-1")))
+	require.NoError(t, gm.Register(makeGroup("shard-2", false, "node-2")))
+
+	// gRPC server
+	lis := bufconn.Listen(1024 * 1024)
+	grpcServer := grpc.NewServer()
+	raftkvv1.RegisterRaftKVServer(grpcServer, NewMultiGroupGRPCServer(gm, mockResolver{}))
+	go func() { _ = grpcServer.Serve(lis) }()
+	defer grpcServer.Stop()
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			return lis.Dial()
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	cl := raftkvv1.NewRaftKVClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Missing group_id returns InvalidArgument when multiple groups exist
+	_, err = cl.Get(ctx, &raftkvv1.GetRequest{Key: "k1"})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	// shard-0 is leader here -> Set + Get succeed
+	_, err = cl.Set(ctx, &raftkvv1.SetRequest{Key: "k1", Value: "v1", Version: 1, GroupId: "shard-0"})
+	require.NoError(t, err)
+	getResp, err := cl.Get(ctx, &raftkvv1.GetRequest{Key: "k1", GroupId: "shard-0"})
+	require.NoError(t, err)
+	require.True(t, getResp.Found)
+	require.Equal(t, "v1", getResp.Value)
+
+	// shard-1 is follower here -> FailedPrecondition with LeaderHint.GroupId == "shard-1"
+	_, err = cl.Get(ctx, &raftkvv1.GetRequest{Key: "k2", GroupId: "shard-1"})
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	require.Equal(t, codes.FailedPrecondition, st.Code())
+	details := st.Details()
+	require.Len(t, details, 1)
+	hint, ok := details[0].(*raftkvv1.LeaderHint)
+	require.True(t, ok)
+	require.Equal(t, "shard-1", hint.GroupId)
+	require.Equal(t, "node-1", hint.LeaderId)
+
+	// HTTP server /status reports all 3 groups
+	httpSvc := NewMultiGroupHTTPServer("node-0", gm, mockResolver{})
+	rec := httptest.NewRecorder()
+	httpSvc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var statusObj StatusResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &statusObj))
+	require.Equal(t, "node-0", statusObj.ID)
+	require.Len(t, statusObj.Groups, 3)
+	require.Equal(t, "leader", statusObj.Groups["shard-0"].Role)
+	require.Equal(t, "follower", statusObj.Groups["shard-1"].Role)
+	require.Equal(t, "node-1", statusObj.Groups["shard-1"].LeaderID)
+}

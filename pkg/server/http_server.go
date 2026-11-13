@@ -9,28 +9,43 @@ import (
 	"github.com/jathurchan/raft/types"
 	"github.com/mathusanm6/raftkv/pkg/cache"
 	"github.com/mathusanm6/raftkv/pkg/eviction"
+	"github.com/mathusanm6/raftkv/pkg/raftnode"
 )
 
 // HTTPServer provides management and monitoring endpoints on port 8080.
 type HTTPServer struct {
-	node     raft.Raft
-	store    *cache.Store
-	eviction eviction.Policy
-	peers    PeerResolver
+	nodeID string
+	groups *raftnode.GroupManager
+	peers  PeerResolver
 }
 
-// NewHTTPServer creates a new HTTPServer.
+// NewHTTPServer creates a single-group HTTPServer.
 func NewHTTPServer(
 	node raft.Raft,
 	store *cache.Store,
 	eviction eviction.Policy,
 	peers PeerResolver,
 ) *HTTPServer {
+	gm := raftnode.NewGroupManager()
+	_ = gm.Register(&raftnode.GroupContext{
+		GroupID:  "default",
+		Node:     node,
+		Store:    store,
+		Eviction: eviction,
+	})
+	return NewMultiGroupHTTPServer("", gm, peers)
+}
+
+// NewMultiGroupHTTPServer creates a Multi-Raft HTTPServer.
+func NewMultiGroupHTTPServer(
+	nodeID string,
+	groups *raftnode.GroupManager,
+	peers PeerResolver,
+) *HTTPServer {
 	return &HTTPServer{
-		node:     node,
-		store:    store,
-		eviction: eviction,
-		peers:    peers,
+		nodeID: nodeID,
+		groups: groups,
+		peers:  peers,
 	}
 }
 
@@ -52,18 +67,23 @@ func (s *HTTPServer) handleLivez(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *HTTPServer) handleReadyz(w http.ResponseWriter, _ *http.Request) {
-	// Readiness: storage loaded and leader known.
-	statusObj := s.node.Status()
-	if statusObj.LeaderID == "" {
-		http.Error(w, "no leader elected", http.StatusServiceUnavailable)
+	// Readiness: storage loaded and every group has a known leader.
+	groups := s.groups.Groups()
+	if len(groups) == 0 {
+		http.Error(w, "no raft groups registered", http.StatusServiceUnavailable)
 		return
+	}
+	for _, g := range groups {
+		if g.Node.Status().LeaderID == "" {
+			http.Error(w, "no leader elected", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
 }
 
-type StatusResponse struct {
-	ID                  string `json:"id"`
+type GroupStatusResponse struct {
 	Role                string `json:"role"`
 	Term                uint64 `json:"term"`
 	LeaderID            string `json:"leader_id"`
@@ -76,34 +96,85 @@ type StatusResponse struct {
 	TombstoneCount      int    `json:"tombstone_count"`
 }
 
-func (s *HTTPServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	statusObj := s.node.Status()
+type StatusResponse struct {
+	ID                  string                         `json:"id"`
+	Role                string                         `json:"role"`
+	Term                uint64                         `json:"term"`
+	LeaderID            string                         `json:"leader_id"`
+	LeaderAddress       string                         `json:"leader_address,omitempty"`
+	CommitIndex         uint64                         `json:"commit_index"`
+	LastApplied         uint64                         `json:"last_applied"`
+	AccountedEntryBytes int64                          `json:"accounted_entry_bytes"`
+	TotalAccountedBytes int64                          `json:"total_accounted_bytes"`
+	EntryCount          int                            `json:"entry_count"`
+	TombstoneCount      int                            `json:"tombstone_count"`
+	Groups              map[string]GroupStatusResponse `json:"groups,omitempty"`
+}
 
-	var leaderAddr string
-	if s.peers != nil && statusObj.LeaderID != "" {
-		leaderAddr = s.peers.ResolveClientAddress(statusObj.LeaderID)
-	}
-
-	roleStr := "follower"
-	switch statusObj.Role {
+func roleToString(role types.NodeRole) string {
+	switch role {
 	case types.RoleLeader:
-		roleStr = "leader"
+		return "leader"
 	case types.RoleCandidate:
-		roleStr = "candidate"
+		return "candidate"
+	default:
+		return "follower"
+	}
+}
+
+func (s *HTTPServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	groups := s.groups.Groups()
+	resp := StatusResponse{
+		ID:     s.nodeID,
+		Groups: make(map[string]GroupStatusResponse, len(groups)),
 	}
 
-	resp := StatusResponse{
-		ID:                  string(statusObj.ID),
-		Role:                roleStr,
-		Term:                uint64(statusObj.Term),
-		LeaderID:            string(statusObj.LeaderID),
-		LeaderAddress:       leaderAddr,
-		CommitIndex:         uint64(statusObj.CommitIndex),
-		LastApplied:         uint64(statusObj.LastApplied),
-		AccountedEntryBytes: s.store.MemoryTracker().EntryBytes(),
-		TotalAccountedBytes: s.store.MemoryTracker().TotalAccountedBytes(),
-		EntryCount:          s.store.Len(),
-		TombstoneCount:      s.store.Tombstones().Count(),
+	for i, g := range groups {
+		statusObj := g.Node.Status()
+		var leaderAddr string
+		if s.peers != nil && statusObj.LeaderID != "" {
+			leaderAddr = s.peers.ResolveClientAddress(statusObj.LeaderID)
+		}
+		roleStr := roleToString(statusObj.Role)
+
+		var entryBytes, totalBytes int64
+		var entryCount, tombstoneCount int
+		if g.Store != nil {
+			entryBytes = g.Store.MemoryTracker().EntryBytes()
+			totalBytes = g.Store.MemoryTracker().TotalAccountedBytes()
+			entryCount = g.Store.Len()
+			tombstoneCount = g.Store.Tombstones().Count()
+		}
+
+		resp.Groups[g.GroupID] = GroupStatusResponse{
+			Role:                roleStr,
+			Term:                uint64(statusObj.Term),
+			LeaderID:            string(statusObj.LeaderID),
+			LeaderAddress:       leaderAddr,
+			CommitIndex:         uint64(statusObj.CommitIndex),
+			LastApplied:         uint64(statusObj.LastApplied),
+			AccountedEntryBytes: entryBytes,
+			TotalAccountedBytes: totalBytes,
+			EntryCount:          entryCount,
+			TombstoneCount:      tombstoneCount,
+		}
+
+		if i == 0 {
+			if resp.ID == "" {
+				resp.ID = string(statusObj.ID)
+			}
+			resp.Role = roleStr
+			resp.Term = uint64(statusObj.Term)
+			resp.LeaderID = string(statusObj.LeaderID)
+			resp.LeaderAddress = leaderAddr
+			resp.CommitIndex = uint64(statusObj.CommitIndex)
+			resp.LastApplied = uint64(statusObj.LastApplied)
+		}
+
+		resp.AccountedEntryBytes += entryBytes
+		resp.TotalAccountedBytes += totalBytes
+		resp.EntryCount += entryCount
+		resp.TombstoneCount += tombstoneCount
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -122,8 +193,10 @@ func (s *HTTPServer) handleResetPolicy(w http.ResponseWriter, r *http.Request) {
 		// In k8s benchmark environment, loadgen pod is permitted
 	}
 
-	if s.eviction != nil {
-		s.eviction.Reset()
+	for _, g := range s.groups.Groups() {
+		if g.Eviction != nil {
+			g.Eviction.Reset()
+		}
 	}
 
 	w.WriteHeader(http.StatusOK)
