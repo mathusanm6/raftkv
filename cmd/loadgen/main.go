@@ -56,9 +56,10 @@ func main() {
 	httpList := strings.Split(*httpAddrs, ",")
 
 	var cacheClient client.CacheClient
-	if strings.ToLower(*system) == "b" || strings.ToLower(*system) == "shardedkv" {
+	switch strings.ToLower(*system) {
+	case "b", "shardedkv":
 		cacheClient, err = client.NewShardedKVClient(grpcList)
-	} else {
+	case "c", "multiraftkv":
 		var groupIDs []string
 		for _, g := range strings.Split(*groupsFlag, ",") {
 			if g = strings.TrimSpace(g); g != "" {
@@ -66,6 +67,8 @@ func main() {
 			}
 		}
 		cacheClient, err = client.NewMultiRaftKVClient(grpcList, httpList, groupIDs)
+	default:
+		cacheClient, err = client.NewRaftKVClient(grpcList, httpList)
 	}
 	if err != nil {
 		log.Fatalf("Failed to initialize cache client: %v", err)

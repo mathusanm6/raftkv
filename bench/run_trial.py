@@ -44,6 +44,10 @@ def reset_cluster(system, namespace="default"):
         run_cmd(f"kubectl delete pod -l app=raftkv -n {namespace} --now", check=False)
         time.sleep(2)
         run_cmd(f"kubectl wait --for=condition=ready pod -l app=raftkv -n {namespace} --timeout=60s")
+    elif system == "c":
+        run_cmd(f"kubectl delete pod -l app=multiraftkv -n {namespace} --now", check=False)
+        time.sleep(2)
+        run_cmd(f"kubectl wait --for=condition=ready pod -l app=multiraftkv -n {namespace} --timeout=60s")
     else:
         run_cmd(f"kubectl delete pod -l app=shardedkv -n {namespace} --now", check=False)
         time.sleep(2)
@@ -85,6 +89,13 @@ def execute_trial(args):
         ])
         http_addrs = ",".join([
             f"raftkv-{i}.raftkv-headless.{namespace}.svc.cluster.local:8080" for i in range(3)
+        ])
+    elif system == "c":
+        grpc_addrs = ",".join([
+            f"multiraftkv-{i}.multiraftkv-headless.{namespace}.svc.cluster.local:9000" for i in range(3)
+        ])
+        http_addrs = ",".join([
+            f"multiraftkv-{i}.multiraftkv-headless.{namespace}.svc.cluster.local:8080" for i in range(3)
         ])
     else:
         grpc_addrs = ",".join([
@@ -144,20 +155,21 @@ def execute_trial(args):
             print("\n" + "!" * 80)
             print(f"[*] T_KILL REACHED ({elapsed:.1f}s >= {t_kill_sec}s). Triggering node failure...")
 
-            if system == "a":
-                # Find current leader
+            if system in ("a", "c"):
+                pod_prefix = "raftkv" if system == "a" else "multiraftkv"
+                # Find current leader (for System C, leader of shard-0)
                 leader_pod = ""
                 for attempt in range(5):
                     for i in range(3):
                         out = run_cmd(
-                            f"kubectl exec raftkv-{i} -n {namespace} -- wget -qO- http://localhost:8080/status",
+                            f"kubectl exec {pod_prefix}-{i} -n {namespace} -- wget -qO- http://localhost:8080/status",
                             check=False
                         )
                         if out:
                             try:
                                 st = json.loads(out)
                                 if st.get("role") == "leader":
-                                    leader_pod = st.get("id", f"raftkv-{i}")
+                                    leader_pod = st.get("id", f"{pod_prefix}-{i}")
                                     break
                             except Exception:
                                 pass
@@ -166,7 +178,7 @@ def execute_trial(args):
                     time.sleep(0.5)
 
                 if not leader_pod:
-                    leader_pod = "raftkv-0"
+                    leader_pod = f"{pod_prefix}-0"
 
                 killed_target = leader_pod
                 print(f"[*] Killing active leader pod: {killed_target}")
@@ -313,7 +325,7 @@ def execute_trial(args):
 
 def main():
     parser = argparse.ArgumentParser(description="Run failure benchmark trial for raftkv / shardedkv")
-    parser.add_argument("--system", choices=["a", "b"], default="a", help="Target system (a=raftkv, b=shardedkv)")
+    parser.add_argument("--system", choices=["a", "b", "c"], default="a", help="Target system (a=raftkv, b=shardedkv, c=multiraftkv)")
     parser.add_argument("--policy", choices=["lru", "lfu", "wtinylfu"], default="wtinylfu", help="Eviction policy")
     parser.add_argument("--rate", type=int, default=500, help="Target open-loop request rate")
     parser.add_argument("--warmup-sec", type=int, default=15, help="Warm-up phase duration in seconds")

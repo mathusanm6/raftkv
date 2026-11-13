@@ -5,6 +5,7 @@ resources:
   - ../../base/postgres
   - ../../base/raftkv
   - ../../base/shardedkv
+  - ../../base/multiraftkv
 
 patches:
   - target:
@@ -21,6 +22,17 @@ patches:
   - target:
       kind: StatefulSet
       name: raftkv
+    patch: |-
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: standard
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 10Gi
+
+  - target:
+      kind: StatefulSet
+      name: multiraftkv
     patch: |-
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
