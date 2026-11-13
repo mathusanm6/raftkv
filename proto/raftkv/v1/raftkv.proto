@@ -13,6 +13,7 @@ service RaftKV {
 
 message GetRequest {
   string key = 1;
+  string group_id = 2;
 }
 
 message GetResponse {
@@ -25,6 +26,7 @@ message SetRequest {
   string key = 1;
   string value = 2;
   int64 version = 3;
+  string group_id = 4;
 }
 
 message SetResponse {}
@@ -32,6 +34,7 @@ message SetResponse {}
 message DeleteRequest {
   string key = 1;
   int64 version = 2;
+  string group_id = 3;
 }
 
 message DeleteResponse {}
@@ -40,6 +43,7 @@ message DeleteResponse {}
 message LeaderHint {
   string leader_id = 1;
   string leader_address = 2;
+  string group_id = 3;
 }
 
 // RaftCommand represents an internal command replicated through Raft consensus.
