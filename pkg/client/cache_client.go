@@ -29,28 +29,41 @@ type CacheClient interface {
 	Close() error
 }
 
-// RaftKVClient implements CacheClient for System A (3-node Raft group with follower redirection).
+// RaftKVClient implements CacheClient for System A (single-group or Multi-Raft with follower redirection).
 type RaftKVClient struct {
 	mu sync.RWMutex
 
-	nodeAddrs  []string
-	httpAddrs  []string
-	conns      map[string]*grpc.ClientConn
-	clients    map[string]raftkvv1.RaftKVClient
-	leaderAddr string
+	nodeAddrs    []string
+	httpAddrs    []string
+	conns        map[string]*grpc.ClientConn
+	clients      map[string]raftkvv1.RaftKVClient
+	leaderAddr   string
+	ring         *hashring.Ring
+	groupLeaders map[string]string
 
 	stopCh    chan struct{}
 	closeOnce sync.Once
 }
 
-// NewRaftKVClient initializes a client for System A.
+// NewRaftKVClient initializes a single-group client for System A.
 func NewRaftKVClient(grpcAddrs []string, httpAddrs []string) (*RaftKVClient, error) {
+	return NewMultiRaftKVClient(grpcAddrs, httpAddrs, nil)
+}
+
+// NewMultiRaftKVClient initializes a Multi-Raft client for System A using consistent hashing
+// across groupIDs. If groupIDs is empty, it operates in single-group mode.
+func NewMultiRaftKVClient(grpcAddrs []string, httpAddrs []string, groupIDs []string) (*RaftKVClient, error) {
 	c := &RaftKVClient{
-		nodeAddrs: grpcAddrs,
-		httpAddrs: httpAddrs,
-		conns:     make(map[string]*grpc.ClientConn),
-		clients:   make(map[string]raftkvv1.RaftKVClient),
-		stopCh:    make(chan struct{}),
+		nodeAddrs:    grpcAddrs,
+		httpAddrs:    httpAddrs,
+		conns:        make(map[string]*grpc.ClientConn),
+		clients:      make(map[string]raftkvv1.RaftKVClient),
+		groupLeaders: make(map[string]string),
+		stopCh:       make(chan struct{}),
+	}
+
+	if len(groupIDs) > 0 {
+		c.ring = hashring.NewRing(groupIDs, hashring.DefaultVirtualNodes)
 	}
 
 	for _, addr := range grpcAddrs {
@@ -65,6 +78,9 @@ func NewRaftKVClient(grpcAddrs []string, httpAddrs []string) (*RaftKVClient, err
 
 	if len(grpcAddrs) > 0 {
 		c.leaderAddr = grpcAddrs[0]
+		for i, gid := range groupIDs {
+			c.groupLeaders[gid] = grpcAddrs[i%len(grpcAddrs)]
+		}
 	}
 
 	go c.leaderPollLoop()
@@ -89,12 +105,20 @@ func (c *RaftKVClient) leaderPollLoop() {
 					var st struct {
 						Role          string `json:"role"`
 						LeaderAddress string `json:"leader_address"`
+						Groups        map[string]struct {
+							Role          string `json:"role"`
+							LeaderAddress string `json:"leader_address"`
+						} `json:"groups"`
 					}
-					if json.NewDecoder(resp.Body).Decode(&st) == nil && st.LeaderAddress != "" {
-						if st.Role == "leader" {
+					if json.NewDecoder(resp.Body).Decode(&st) == nil {
+						if len(st.Groups) > 0 {
+							for gid, gst := range st.Groups {
+								if gst.Role == "leader" && gst.LeaderAddress != "" {
+									c.updateGroupLeader(gid, gst.LeaderAddress)
+								}
+							}
+						} else if st.LeaderAddress != "" && st.Role == "leader" {
 							c.updateLeader(st.LeaderAddress)
-							_ = resp.Body.Close()
-							break
 						}
 					}
 					_ = resp.Body.Close()
@@ -104,10 +128,24 @@ func (c *RaftKVClient) leaderPollLoop() {
 	}
 }
 
-func (c *RaftKVClient) getClient() (raftkvv1.RaftKVClient, string) {
+func (c *RaftKVClient) resolveGroup(key string) string {
+	if c.ring == nil {
+		return ""
+	}
+	return c.ring.GetShard(key)
+}
+
+func (c *RaftKVClient) getClient(groupID string) (raftkvv1.RaftKVClient, string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	if groupID != "" {
+		if addr := c.groupLeaders[groupID]; addr != "" {
+			if cl, ok := c.clients[addr]; ok {
+				return cl, addr
+			}
+		}
+	}
 	if c.leaderAddr != "" {
 		if cl, ok := c.clients[c.leaderAddr]; ok {
 			return cl, c.leaderAddr
@@ -140,13 +178,21 @@ func (c *RaftKVClient) reconnect(addr string) {
 }
 
 func (c *RaftKVClient) updateLeader(leaderAddr string) {
+	c.updateGroupLeader("", leaderAddr)
+}
+
+func (c *RaftKVClient) updateGroupLeader(groupID, leaderAddr string) {
 	if leaderAddr == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.leaderAddr = leaderAddr
+	if groupID != "" {
+		c.groupLeaders[groupID] = leaderAddr
+	} else {
+		c.leaderAddr = leaderAddr
+	}
 	if _, ok := c.clients[leaderAddr]; !ok {
 		// Connect to new leader address if not already in pool
 		conn, err := grpc.NewClient(leaderAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -157,17 +203,17 @@ func (c *RaftKVClient) updateLeader(leaderAddr string) {
 	}
 }
 
-func extractLeaderHint(err error) string {
+func extractLeaderHint(err error) (string, string) {
 	if st, ok := status.FromError(err); ok {
 		if st.Code() == codes.FailedPrecondition {
 			for _, detail := range st.Details() {
 				if hint, ok := detail.(*raftkvv1.LeaderHint); ok {
-					return hint.LeaderAddress
+					return hint.GroupId, hint.LeaderAddress
 				}
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func isTransportError(err error) bool {
@@ -181,25 +227,28 @@ func isTransportError(err error) bool {
 	return st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded || st.Code() == codes.Canceled
 }
 
-// Get performs a read request with follower redirection retry.
-func (c *RaftKVClient) Get(ctx context.Context, key string) (string, int64, bool, error) {
-	client, addr := c.getClient()
-	if client == nil {
-		return "", 0, false, ErrCacheUnavailable
+func (c *RaftKVClient) doWithRedirect(groupID string, fn func(raftkvv1.RaftKVClient) error) error {
+	cl, addr := c.getClient(groupID)
+	if cl == nil {
+		return ErrCacheUnavailable
 	}
 
-	resp, err := client.Get(ctx, &raftkvv1.GetRequest{Key: key})
+	err := fn(cl)
 	if err == nil {
-		return resp.Value, resp.Version, resp.Found, nil
+		return nil
 	}
 
 	// 1. Follower redirection via LeaderHint
-	if newLeader := extractLeaderHint(err); newLeader != "" {
-		c.updateLeader(newLeader)
+	if hintGroup, newLeader := extractLeaderHint(err); newLeader != "" {
+		targetGroup := groupID
+		if hintGroup != "" {
+			targetGroup = hintGroup
+		}
+		c.updateGroupLeader(targetGroup, newLeader)
 		if retryClient := c.getClientByAddr(newLeader); retryClient != nil {
-			resp, err = retryClient.Get(ctx, &raftkvv1.GetRequest{Key: key})
+			err = fn(retryClient)
 			if err == nil {
-				return resp.Value, resp.Version, resp.Found, nil
+				return nil
 			}
 		}
 	}
@@ -215,156 +264,69 @@ func (c *RaftKVClient) Get(ctx context.Context, key string) (string, int64, bool
 			if altClient == nil {
 				continue
 			}
-			resp, err2 := altClient.Get(ctx, &raftkvv1.GetRequest{Key: key})
+			err2 := fn(altClient)
 			if err2 == nil {
-				c.updateLeader(altAddr)
-				return resp.Value, resp.Version, resp.Found, nil
+				c.updateGroupLeader(groupID, altAddr)
+				return nil
 			}
-			if altLeader := extractLeaderHint(err2); altLeader != "" {
-				c.updateLeader(altLeader)
+			if hintGroup, altLeader := extractLeaderHint(err2); altLeader != "" {
+				targetGroup := groupID
+				if hintGroup != "" {
+					targetGroup = hintGroup
+				}
+				c.updateGroupLeader(targetGroup, altLeader)
 				if retryLeader := c.getClientByAddr(altLeader); retryLeader != nil {
-					resp, err3 := retryLeader.Get(ctx, &raftkvv1.GetRequest{Key: key})
-					if err3 == nil {
-						return resp.Value, resp.Version, resp.Found, nil
+					if err3 := fn(retryLeader); err3 == nil {
+						return nil
 					}
 				}
 			}
 		}
 	}
 
-	return "", 0, false, err
+	return err
+}
+
+// Get performs a read request with follower redirection retry.
+func (c *RaftKVClient) Get(ctx context.Context, key string) (string, int64, bool, error) {
+	groupID := c.resolveGroup(key)
+	var resp *raftkvv1.GetResponse
+	err := c.doWithRedirect(groupID, func(cl raftkvv1.RaftKVClient) error {
+		var callErr error
+		resp, callErr = cl.Get(ctx, &raftkvv1.GetRequest{Key: key, GroupId: groupID})
+		return callErr
+	})
+	if err != nil {
+		return "", 0, false, err
+	}
+	return resp.Value, resp.Version, resp.Found, nil
 }
 
 // Set performs a write request with follower redirection retry.
 func (c *RaftKVClient) Set(ctx context.Context, key, value string, version int64) error {
-	client, addr := c.getClient()
-	if client == nil {
-		return ErrCacheUnavailable
-	}
-
-	_, err := client.Set(ctx, &raftkvv1.SetRequest{
-		Key:     key,
-		Value:   value,
-		Version: version,
+	groupID := c.resolveGroup(key)
+	return c.doWithRedirect(groupID, func(cl raftkvv1.RaftKVClient) error {
+		_, err := cl.Set(ctx, &raftkvv1.SetRequest{
+			Key:     key,
+			Value:   value,
+			Version: version,
+			GroupId: groupID,
+		})
+		return err
 	})
-	if err == nil {
-		return nil
-	}
-
-	if newLeader := extractLeaderHint(err); newLeader != "" {
-		c.updateLeader(newLeader)
-		if retryClient := c.getClientByAddr(newLeader); retryClient != nil {
-			_, err = retryClient.Set(ctx, &raftkvv1.SetRequest{
-				Key:     key,
-				Value:   value,
-				Version: version,
-			})
-			if err == nil {
-				return nil
-			}
-		}
-	}
-
-	if isTransportError(err) {
-		c.reconnect(addr)
-		for _, altAddr := range c.nodeAddrs {
-			if altAddr == addr {
-				continue
-			}
-			altClient := c.getClientByAddr(altAddr)
-			if altClient == nil {
-				continue
-			}
-			_, err2 := altClient.Set(ctx, &raftkvv1.SetRequest{
-				Key:     key,
-				Value:   value,
-				Version: version,
-			})
-			if err2 == nil {
-				c.updateLeader(altAddr)
-				return nil
-			}
-			if altLeader := extractLeaderHint(err2); altLeader != "" {
-				c.updateLeader(altLeader)
-				if retryLeader := c.getClientByAddr(altLeader); retryLeader != nil {
-					_, err3 := retryLeader.Set(ctx, &raftkvv1.SetRequest{
-						Key:     key,
-						Value:   value,
-						Version: version,
-					})
-					if err3 == nil {
-						return nil
-					}
-				}
-			}
-		}
-	}
-
-	return err
 }
 
 // Delete performs an invalidation request with follower redirection retry.
 func (c *RaftKVClient) Delete(ctx context.Context, key string, version int64) error {
-	client, addr := c.getClient()
-	if client == nil {
-		return ErrCacheUnavailable
-	}
-
-	_, err := client.Delete(ctx, &raftkvv1.DeleteRequest{
-		Key:     key,
-		Version: version,
+	groupID := c.resolveGroup(key)
+	return c.doWithRedirect(groupID, func(cl raftkvv1.RaftKVClient) error {
+		_, err := cl.Delete(ctx, &raftkvv1.DeleteRequest{
+			Key:     key,
+			Version: version,
+			GroupId: groupID,
+		})
+		return err
 	})
-	if err == nil {
-		return nil
-	}
-
-	if newLeader := extractLeaderHint(err); newLeader != "" {
-		c.updateLeader(newLeader)
-		if retryClient := c.getClientByAddr(newLeader); retryClient != nil {
-			_, err = retryClient.Delete(ctx, &raftkvv1.DeleteRequest{
-				Key:     key,
-				Version: version,
-			})
-			if err == nil {
-				return nil
-			}
-		}
-	}
-
-	if isTransportError(err) {
-		c.reconnect(addr)
-		for _, altAddr := range c.nodeAddrs {
-			if altAddr == addr {
-				continue
-			}
-			altClient := c.getClientByAddr(altAddr)
-			if altClient == nil {
-				continue
-			}
-			_, err2 := altClient.Delete(ctx, &raftkvv1.DeleteRequest{
-				Key:     key,
-				Version: version,
-			})
-			if err2 == nil {
-				c.updateLeader(altAddr)
-				return nil
-			}
-			if altLeader := extractLeaderHint(err2); altLeader != "" {
-				c.updateLeader(altLeader)
-				if retryLeader := c.getClientByAddr(altLeader); retryLeader != nil {
-					_, err3 := retryLeader.Delete(ctx, &raftkvv1.DeleteRequest{
-						Key:     key,
-						Version: version,
-					})
-					if err3 == nil {
-						return nil
-					}
-				}
-			}
-		}
-	}
-
-	return err
 }
 
 // Close closes all client connections.

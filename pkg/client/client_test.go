@@ -3,11 +3,17 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"sync"
 	"testing"
 	"time"
 
+	raftkvv1 "github.com/mathusanm6/raftkv/proto/raftkv/v1"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type mockCacheClient struct {
@@ -199,4 +205,109 @@ func TestCacheAsideDeleteRetry(t *testing.T) {
 		_, exists := cache.data["k-retry"]
 		return !exists
 	}, 1*time.Second, 50*time.Millisecond)
+}
+
+type mockMultiRaftServer struct {
+	raftkvv1.UnimplementedRaftKVServer
+	mu      sync.Mutex
+	addr    string
+	leaders map[string]string // groupID -> leaderAddr
+	data    map[string]map[string]string
+}
+
+func (m *mockMultiRaftServer) checkLeader(groupID string) error {
+	leader := m.leaders[groupID]
+	if leader == m.addr {
+		return nil
+	}
+	st := status.New(codes.FailedPrecondition, "not leader")
+	stWith, err := st.WithDetails(&raftkvv1.LeaderHint{
+		GroupId:       groupID,
+		LeaderId:      leader,
+		LeaderAddress: leader,
+	})
+	if err == nil {
+		return stWith.Err()
+	}
+	return st.Err()
+}
+
+func (m *mockMultiRaftServer) Set(_ context.Context, req *raftkvv1.SetRequest) (*raftkvv1.SetResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkLeader(req.GroupId); err != nil {
+		return nil, err
+	}
+	if m.data[req.GroupId] == nil {
+		m.data[req.GroupId] = make(map[string]string)
+	}
+	m.data[req.GroupId][req.Key] = req.Value
+	return &raftkvv1.SetResponse{}, nil
+}
+
+func (m *mockMultiRaftServer) Get(_ context.Context, req *raftkvv1.GetRequest) (*raftkvv1.GetResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkLeader(req.GroupId); err != nil {
+		return nil, err
+	}
+	val, ok := m.data[req.GroupId][req.Key]
+	return &raftkvv1.GetResponse{Found: ok, Value: val, Version: 1}, nil
+}
+
+func (m *mockMultiRaftServer) Delete(_ context.Context, req *raftkvv1.DeleteRequest) (*raftkvv1.DeleteResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkLeader(req.GroupId); err != nil {
+		return nil, err
+	}
+	delete(m.data[req.GroupId], req.Key)
+	return &raftkvv1.DeleteResponse{}, nil
+}
+
+func TestMultiRaftKVClientRoutingAndRedirect(t *testing.T) {
+	lis0, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	lis1, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	addr0 := lis0.Addr().String()
+	addr1 := lis1.Addr().String()
+	leaders := map[string]string{
+		"shard-0": addr1, // Intentionally flipped from initial round-robin so redirect is exercised
+		"shard-1": addr0,
+		"shard-2": addr1,
+	}
+
+	srv0 := grpc.NewServer()
+	raftkvv1.RegisterRaftKVServer(srv0, &mockMultiRaftServer{addr: addr0, leaders: leaders, data: make(map[string]map[string]string)})
+	go func() { _ = srv0.Serve(lis0) }()
+	defer srv0.Stop()
+
+	srv1 := grpc.NewServer()
+	raftkvv1.RegisterRaftKVServer(srv1, &mockMultiRaftServer{addr: addr1, leaders: leaders, data: make(map[string]map[string]string)})
+	go func() { _ = srv1.Serve(lis1) }()
+	defer srv1.Stop()
+
+	cl, err := NewMultiRaftKVClient([]string{addr0, addr1}, nil, []string{"shard-0", "shard-1", "shard-2"})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Write and read keys across all 3 shards
+	for i := 0; i < 30; i++ {
+		k := fmt.Sprintf("key-%d", i)
+		v := fmt.Sprintf("val-%d", i)
+		require.NoError(t, cl.Set(ctx, k, v, 1))
+		got, _, found, err := cl.Get(ctx, k)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, v, got)
+		require.NoError(t, cl.Delete(ctx, k, 2))
+		_, _, found, err = cl.Get(ctx, k)
+		require.NoError(t, err)
+		require.False(t, found)
+	}
 }
