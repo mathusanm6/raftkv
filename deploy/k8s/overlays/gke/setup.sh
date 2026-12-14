@@ -47,28 +47,29 @@ if ! gcloud container clusters describe "${CLUSTER_NAME}" \
     --project="${PROJECT_ID}" \
     --zone="${ZONE}" \
     --num-nodes=1 \
-    --machine-type=e2-standard-4 \
+    --machine-type=e2-standard-2 \
     --quiet
 
-  echo "==> Creating dedicated node pools (pool-cache, pool-db, pool-loadgen)..."
+  echo "==> Creating pool-cache (3 x e2-standard-2 = 6 vCPUs)..."
   gcloud container node-pools create pool-cache \
     --cluster="${CLUSTER_NAME}" --zone="${ZONE}" --project="${PROJECT_ID}" \
-    --num-nodes=3 --machine-type=e2-standard-4 --disk-type=pd-ssd --disk-size=100 \
+    --num-nodes=3 --machine-type=e2-standard-2 --disk-type=pd-ssd --disk-size=100 \
     --quiet
 
+  echo "==> Removing default-pool before creating remaining pools (keeps peak <= 12 vCPUs)..."
+  gcloud container node-pools delete default-pool \
+    --cluster="${CLUSTER_NAME}" --zone="${ZONE}" --project="${PROJECT_ID}" \
+    --quiet
+
+  echo "==> Creating pool-db (1 x e2-standard-2 = 2 vCPUs) and pool-loadgen (1 x e2-standard-4 = 4 vCPUs)..."
   gcloud container node-pools create pool-db \
     --cluster="${CLUSTER_NAME}" --zone="${ZONE}" --project="${PROJECT_ID}" \
-    --num-nodes=1 --machine-type=e2-standard-4 --disk-type=pd-ssd --disk-size=200 \
+    --num-nodes=1 --machine-type=e2-standard-2 --disk-type=pd-ssd --disk-size=200 \
     --quiet
 
   gcloud container node-pools create pool-loadgen \
     --cluster="${CLUSTER_NAME}" --zone="${ZONE}" --project="${PROJECT_ID}" \
-    --num-nodes=1 --machine-type=e2-standard-8 --disk-type=pd-standard --disk-size=100 \
-    --quiet
-
-  echo "==> Removing default-pool..."
-  gcloud container node-pools delete default-pool \
-    --cluster="${CLUSTER_NAME}" --zone="${ZONE}" --project="${PROJECT_ID}" \
+    --num-nodes=1 --machine-type=e2-standard-4 --disk-type=pd-standard --disk-size=100 \
     --quiet
 fi
 

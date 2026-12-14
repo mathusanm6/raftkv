@@ -32,6 +32,9 @@ patches:
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: pd-ssd
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "500m"
 
   # GKE Topology Spread & SSD Disks for RaftKV
   - target:
@@ -54,6 +57,9 @@ patches:
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: pd-ssd
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "500m"
 
   # GKE Node Selector for ShardedKV
   - target:
@@ -73,6 +79,9 @@ patches:
             labelSelector:
               matchLabels:
                 app: shardedkv
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "500m"
 
   # GKE Topology Spread & SSD Disks for MultiRaftKV
   - target:
@@ -95,6 +104,9 @@ patches:
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: pd-ssd
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "500m"
 
   # GKE Node Selector for Benchmark Load Generator
   - target:
