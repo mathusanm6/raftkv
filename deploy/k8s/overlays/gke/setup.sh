@@ -40,6 +40,15 @@ fi
 
 gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 
+PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)" --quiet)"
+echo "==> Granting Artifact Registry reader to GKE default compute SA (${PROJECT_NUMBER}-compute@developer.gserviceaccount.com)..."
+gcloud artifacts repositories add-iam-policy-binding "${AR_REPO}" \
+  --location="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/artifactregistry.reader" \
+  --quiet >/dev/null
+
 if ! gcloud container clusters describe "${CLUSTER_NAME}" \
   --zone="${ZONE}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
   echo "==> Creating GKE cluster '${CLUSTER_NAME}' in ${ZONE}..."

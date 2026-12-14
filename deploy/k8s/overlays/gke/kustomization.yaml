@@ -10,13 +10,13 @@ resources:
 
 images:
   - name: raftkv
-    newName: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/raftkv/raftkv
+    newName: us-central1-docker.pkg.dev/project-86a75412-4787-4b2d-ad7/raftkv/raftkv
     newTag: latest
   - name: shardedkv
-    newName: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/raftkv/shardedkv
+    newName: us-central1-docker.pkg.dev/project-86a75412-4787-4b2d-ad7/raftkv/shardedkv
     newTag: latest
   - name: loadgen
-    newName: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/raftkv/loadgen
+    newName: us-central1-docker.pkg.dev/project-86a75412-4787-4b2d-ad7/raftkv/loadgen
     newTag: latest
 
 patches:
@@ -31,7 +31,7 @@ patches:
           cloud.google.com/gke-nodepool: pool-db
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
-        value: pd-ssd
+        value: premium-rwo
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
         value: 20Gi
@@ -59,7 +59,7 @@ patches:
                 app: raftkv
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
-        value: pd-ssd
+        value: premium-rwo
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
         value: 10Gi
@@ -109,7 +109,7 @@ patches:
                 app: multiraftkv
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
-        value: pd-ssd
+        value: premium-rwo
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
         value: 10Gi
