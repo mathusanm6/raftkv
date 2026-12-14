@@ -5,7 +5,19 @@ resources:
   - ../../base/postgres
   - ../../base/raftkv
   - ../../base/shardedkv
+  - ../../base/multiraftkv
   - ../../base/benchmark
+
+images:
+  - name: raftkv
+    newName: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/raftkv/raftkv
+    newTag: latest
+  - name: shardedkv
+    newName: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/raftkv/shardedkv
+    newTag: latest
+  - name: loadgen
+    newName: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/raftkv/loadgen
+    newTag: latest
 
 patches:
   # GKE Pool Placement & SSD Disks for Postgres
@@ -61,6 +73,28 @@ patches:
             labelSelector:
               matchLabels:
                 app: shardedkv
+
+  # GKE Topology Spread & SSD Disks for MultiRaftKV
+  - target:
+      kind: StatefulSet
+      name: multiraftkv
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          cloud.google.com/gke-nodepool: pool-cache
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: DoNotSchedule
+            labelSelector:
+              matchLabels:
+                app: multiraftkv
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: pd-ssd
 
   # GKE Node Selector for Benchmark Load Generator
   - target:

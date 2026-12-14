@@ -112,9 +112,14 @@ def execute_trial(args):
 
     # 3. Launch Loadgen Job/Pod
     print(f"[*] Launching benchmark pod {trial_name} in Kubernetes...")
+    overrides_flag = ""
+    if args.node_pool:
+        overrides = json.dumps({"spec": {"nodeSelector": {"cloud.google.com/gke-nodepool": args.node_pool}}})
+        overrides_flag = f"--overrides='{overrides}' "
     cmd = (
         f"kubectl run {trial_name} -n {namespace} "
-        f"--image={args.image} --image-pull-policy={args.image_pull_policy} --restart=Never -- "
+        f"--image={args.image} --image-pull-policy={args.image_pull_policy} --restart=Never "
+        f"{overrides_flag}-- "
         f"-system={system} "
         f"-grpc-addrs={grpc_addrs} "
         f"-http-addrs={http_addrs} "
@@ -335,6 +340,7 @@ def main():
     parser.add_argument("--namespace", default="default", help="Kubernetes namespace")
     parser.add_argument("--image", default="loadgen:latest", help="Loadgen image")
     parser.add_argument("--image-pull-policy", default="IfNotPresent", help="Loadgen image pull policy")
+    parser.add_argument("--node-pool", default="", help="Optional GKE node pool (cloud.google.com/gke-nodepool) for loadgen pod")
     parser.add_argument("--skip-reset", action="store_true", help="Skip cluster reset step")
     parser.add_argument("--output-dir", default="results", help="Directory for trial CSV and JSON results")
 
