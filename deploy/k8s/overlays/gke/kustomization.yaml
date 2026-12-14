@@ -33,6 +33,9 @@ patches:
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: pd-ssd
       - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 20Gi
+      - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: "500m"
 
@@ -57,6 +60,9 @@ patches:
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: pd-ssd
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 10Gi
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: "500m"
@@ -104,6 +110,9 @@ patches:
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: pd-ssd
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 10Gi
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: "500m"
