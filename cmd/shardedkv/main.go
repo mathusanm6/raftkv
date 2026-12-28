@@ -43,8 +43,13 @@ func main() {
 	case "lfu":
 		policy = eviction.NewLFU()
 	default:
-		// Capacity for 64 MiB is approx 102,700 items
-		policy = eviction.NewWTinyLFU(102700)
+		usable := *maxMemory - cache.TombstoneReserveBytes
+		entrySize := int64(cache.MaxKeyBytes) + int64(cache.MaxValueBytes) + cache.FixedEntryOverhead
+		itemCap := int(usable / entrySize)
+		if itemCap < 100 {
+			itemCap = 100
+		}
+		policy = eviction.NewWTinyLFU(itemCap)
 	}
 
 	shard := shardedkv.NewShard(policy, *maxMemory)

@@ -186,6 +186,32 @@ func TestShardGRPCAndHTTP(t *testing.T) {
 	require.Equal(t, 1, statusObj.EntryCount)
 }
 
+func TestShardSetSelfEvictionDoesNotExceedMaxBytes(t *testing.T) {
+	largeVal := string(make([]byte, 80))
+	largeBytes := cache.EntryAccountedBytes("k1", largeVal)
+	// Fits k1(small)+k2(small)=150 and k1(large)=154 alone, not k1(large)+k2(small)=229.
+	maxMemory := cache.TombstoneReserveBytes + largeBytes
+
+	lru := eviction.NewLRU()
+	shard := NewShard(lru, maxMemory)
+	ctx := context.Background()
+
+	// Add k1 first (so k1 is LRU victim), then k2.
+	require.NoError(t, shard.Set(ctx, "k1", "a", 1))
+	require.NoError(t, shard.Set(ctx, "k2", "b", 1))
+	require.Equal(t, 2, shard.Store().Len())
+	require.Equal(t, []string{"k1"}, lru.SelectVictims(1))
+
+	// Grow k1 so eviction must evict k1 first, then k2.
+	require.NoError(t, shard.Set(ctx, "k1", largeVal, 2))
+	require.LessOrEqual(t, shard.Store().MemoryTracker().TotalAccountedBytes(), maxMemory)
+	val, ver, found, err := shard.Get(ctx, "k1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, largeVal, val)
+	require.Equal(t, int64(2), ver)
+}
+
 func BenchmarkShardSynchronousSet(b *testing.B) {
 	lru := eviction.NewLRU()
 	shard := NewShard(lru, 0)
