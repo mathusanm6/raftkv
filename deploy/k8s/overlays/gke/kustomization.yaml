@@ -29,7 +29,7 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           cloud.google.com/gke-nodepool: pool-db
-      - op: replace
+      - op: add
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: premium-rwo
       - op: replace
@@ -57,12 +57,15 @@ patches:
             labelSelector:
               matchLabels:
                 app: raftkv
-      - op: replace
+      - op: add
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: premium-rwo
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
         value: 10Gi
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: "500m"
@@ -86,6 +89,9 @@ patches:
               matchLabels:
                 app: shardedkv
       - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
+      - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: "500m"
 
@@ -107,12 +113,15 @@ patches:
             labelSelector:
               matchLabels:
                 app: multiraftkv
-      - op: replace
+      - op: add
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: premium-rwo
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
         value: 10Gi
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
       - op: replace
         path: /spec/template/spec/containers/0/resources/requests/cpu
         value: "500m"
@@ -126,3 +135,6 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           cloud.google.com/gke-nodepool: pool-loadgen
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always

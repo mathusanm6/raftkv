@@ -26,10 +26,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: GOMEMLIMIT
               value: "410MiB"
           args:
-            - "-peers=raftkv-0=raftkv-0.raftkv-headless.default.svc.cluster.local:9001=raftkv-0.raftkv-headless.default.svc.cluster.local:9000,raftkv-1=raftkv-1.raftkv-headless.default.svc.cluster.local:9001=raftkv-1.raftkv-headless.default.svc.cluster.local:9000,raftkv-2=raftkv-2.raftkv-headless.default.svc.cluster.local:9001=raftkv-2.raftkv-headless.default.svc.cluster.local:9000"
+            - "-peers=raftkv-0=raftkv-0.raftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9001=raftkv-0.raftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9000,raftkv-1=raftkv-1.raftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9001=raftkv-1.raftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9000,raftkv-2=raftkv-2.raftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9001=raftkv-2.raftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9000"
             - "-groups=default"
             - "-data-dir=/data"
             - "-eviction-policy=w-tinylfu"

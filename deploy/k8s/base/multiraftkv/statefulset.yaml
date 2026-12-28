@@ -26,10 +26,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: GOMEMLIMIT
               value: "410MiB"
           args:
-            - "-peers=multiraftkv-0=multiraftkv-0.multiraftkv-headless.default.svc.cluster.local:9001=multiraftkv-0.multiraftkv-headless.default.svc.cluster.local:9000,multiraftkv-1=multiraftkv-1.multiraftkv-headless.default.svc.cluster.local:9001=multiraftkv-1.multiraftkv-headless.default.svc.cluster.local:9000,multiraftkv-2=multiraftkv-2.multiraftkv-headless.default.svc.cluster.local:9001=multiraftkv-2.multiraftkv-headless.default.svc.cluster.local:9000"
+            - "-peers=multiraftkv-0=multiraftkv-0.multiraftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9001=multiraftkv-0.multiraftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9000,multiraftkv-1=multiraftkv-1.multiraftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9001=multiraftkv-1.multiraftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9000,multiraftkv-2=multiraftkv-2.multiraftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9001=multiraftkv-2.multiraftkv-headless.$(POD_NAMESPACE).svc.cluster.local:9000"
             - "-groups=shard-0,shard-1,shard-2"
             - "-data-dir=/data"
             - "-eviction-policy=w-tinylfu"
