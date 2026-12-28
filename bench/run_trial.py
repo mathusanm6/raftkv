@@ -37,22 +37,78 @@ def get_raft_leader(http_addrs):
             pass
     return None
 
-def reset_cluster(system, namespace="default"):
-    print(f"[*] Resetting {system} cluster...")
-    if system == "a":
-        # Delete pods and recreate to clear in-memory state and ensure fresh term
-        run_cmd(f"kubectl delete pod -l app=raftkv -n {namespace} --now", check=False)
-        time.sleep(2)
-        run_cmd(f"kubectl wait --for=condition=ready pod -l app=raftkv -n {namespace} --timeout=60s")
-    elif system == "c":
-        run_cmd(f"kubectl delete pod -l app=multiraftkv -n {namespace} --now", check=False)
-        time.sleep(2)
-        run_cmd(f"kubectl wait --for=condition=ready pod -l app=multiraftkv -n {namespace} --timeout=60s")
+POLICY_FLAG_MAP = {
+    "wtinylfu": "w-tinylfu",
+    "lru": "lru",
+    "lfu": "lfu",
+}
+
+def patch_statefulset_policy(app, policy, namespace="default"):
+    policy_flag = POLICY_FLAG_MAP.get(policy, policy)
+    raw = run_cmd(f"kubectl get statefulset {app} -n {namespace} -o json")
+    sts = json.loads(raw)
+    container = sts["spec"]["template"]["spec"]["containers"][0]
+    args = list(container.get("args", []))
+    target_arg = f"-eviction-policy={policy_flag}"
+    updated = False
+    for i, arg in enumerate(args):
+        if arg.startswith("-eviction-policy="):
+            args[i] = target_arg
+            updated = True
+            break
+    if not updated:
+        args.append(target_arg)
+    patch = json.dumps({"spec": {"template": {"spec": {"containers": [{"name": container["name"], "args": args}]}}}})
+    run_cmd(f"kubectl patch statefulset {app} -n {namespace} --type=strategic -p '{patch}'")
+
+def reset_postgres(namespace="default"):
+    print("[*] Resetting PostgreSQL item versions to 1...")
+    run_cmd(
+        f"kubectl exec postgres-0 -n {namespace} -- psql -U postgres -d raftkv "
+        "-c \"UPDATE items SET value = 'val-v1-' || repeat('x', 505), version = 1 WHERE version <> 1;\""
+    )
+
+def reset_cluster(system, policy, namespace="default"):
+    app = "raftkv" if system == "a" else ("multiraftkv" if system == "c" else "shardedkv")
+    print(f"[*] Resetting {system} cluster ({app}, policy={policy})...")
+    patch_statefulset_policy(app, policy, namespace=namespace)
+    if system in ("a", "c"):
+        # Scale down, wipe PVCs so prior WAL/snapshots cannot pollute the new trial, then scale back up.
+        run_cmd(f"kubectl scale statefulset {app} -n {namespace} --replicas=0")
+        run_cmd(f"kubectl wait --for=delete pod -l app={app} -n {namespace} --timeout=60s", check=False)
+        run_cmd(f"kubectl delete pvc -l app={app} -n {namespace} --ignore-not-found=true")
+        run_cmd(f"kubectl scale statefulset {app} -n {namespace} --replicas=3")
+        run_cmd(f"kubectl wait --for=condition=ready pod -l app={app} -n {namespace} --timeout=120s")
     else:
-        run_cmd(f"kubectl delete pod -l app=shardedkv -n {namespace} --now", check=False)
+        run_cmd(f"kubectl delete pod -l app={app} -n {namespace} --now", check=False)
         time.sleep(2)
-        run_cmd(f"kubectl wait --for=condition=ready pod -l app=shardedkv -n {namespace} --timeout=60s")
+        run_cmd(f"kubectl wait --for=condition=ready pod -l app={app} -n {namespace} --timeout=60s")
+    reset_postgres(namespace=namespace)
     print(f"[✓] {system} cluster reset complete and ready.")
+
+def resolve_leader_info(pod_prefix, namespace="default"):
+    """Query /status across all 3 pods and return (leader_pod, group_leaders_map)."""
+    leader_pod = ""
+    group_leaders = {}
+    for i in range(3):
+        out = run_cmd(
+            f"kubectl exec {pod_prefix}-{i} -n {namespace} -- wget -qO- http://localhost:8080/status",
+            check=False
+        )
+        if not out:
+            continue
+        try:
+            st = json.loads(out)
+        except Exception:
+            continue
+        if st.get("role") == "leader" and not leader_pod:
+            leader_pod = st.get("id", f"{pod_prefix}-{i}")
+        for gid, gst in (st.get("groups") or {}).items():
+            if gst.get("role") == "leader":
+                group_leaders[gid] = st.get("id", f"{pod_prefix}-{i}")
+            elif gid not in group_leaders and gst.get("leader_id"):
+                group_leaders[gid] = gst["leader_id"]
+    return leader_pod, group_leaders
 
 def execute_trial(args):
     system = args.system.lower()
@@ -80,7 +136,7 @@ def execute_trial(args):
 
     # 1. Reset
     if not args.skip_reset:
-        reset_cluster(system, namespace=namespace)
+        reset_cluster(system, policy, namespace=namespace)
 
     # 2. Configure endpoints
     if system == "a":
@@ -116,6 +172,7 @@ def execute_trial(args):
     if args.node_pool:
         overrides = json.dumps({"spec": {"nodeSelector": {"cloud.google.com/gke-nodepool": args.node_pool}}})
         overrides_flag = f"--overrides='{overrides}' "
+    seed = 133742 + args.iteration
     cmd = (
         f"kubectl run {trial_name} -n {namespace} "
         f"--image={args.image} --image-pull-policy={args.image_pull_policy} --restart=Never "
@@ -126,6 +183,7 @@ def execute_trial(args):
         f"-postgres-url=\"{pg_url}\" "
         f"-rate={rate} "
         f"-duration={total_sec}s "
+        f"-seed={seed} "
         f"-output-csv=/tmp/results.csv"
     )
     run_cmd(cmd)
@@ -149,11 +207,27 @@ def execute_trial(args):
     print(f"[✓] Load generator clock synchronised (sec 1 observed).")
     killed = False
     killed_target = ""
+    actual_kill_sec = None
+    pre_resolved_leader = ""
+    pre_resolved_groups = {}
+    killed_groups = []
+    pre_resolve_done = False
 
     while True:
         elapsed = time.time() - start_time
-        if elapsed >= total_sec + 5:
-            break
+
+        # Pre-resolve the leader 5 s before t_kill_sec so the kill fires immediately.
+        if (
+            not pre_resolve_done
+            and system in ("a", "c")
+            and t_kill_sec >= 5
+            and elapsed >= t_kill_sec - 5
+        ):
+            pod_prefix = "raftkv" if system == "a" else "multiraftkv"
+            pre_resolved_leader, pre_resolved_groups = resolve_leader_info(pod_prefix, namespace=namespace)
+            pre_resolve_done = True
+            if pre_resolved_leader:
+                print(f"[*] Pre-resolved leader: {pre_resolved_leader} (groups={pre_resolved_groups})")
 
         # Check if it's kill time
         if not killed and elapsed >= t_kill_sec:
@@ -162,43 +236,43 @@ def execute_trial(args):
 
             if system in ("a", "c"):
                 pod_prefix = "raftkv" if system == "a" else "multiraftkv"
-                # Find current leader (for System C, leader of shard-0)
-                leader_pod = ""
-                for attempt in range(5):
-                    for i in range(3):
-                        out = run_cmd(
-                            f"kubectl exec {pod_prefix}-{i} -n {namespace} -- wget -qO- http://localhost:8080/status",
-                            check=False
-                        )
-                        if out:
-                            try:
-                                st = json.loads(out)
-                                if st.get("role") == "leader":
-                                    leader_pod = st.get("id", f"{pod_prefix}-{i}")
-                                    break
-                            except Exception:
-                                pass
-                    if leader_pod:
-                        break
-                    time.sleep(0.5)
+                leader_pod = pre_resolved_leader
+                group_leaders = pre_resolved_groups
+                if not leader_pod:
+                    for _ in range(5):
+                        leader_pod, group_leaders = resolve_leader_info(pod_prefix, namespace=namespace)
+                        if leader_pod:
+                            break
+                        time.sleep(0.5)
 
                 if not leader_pod:
                     leader_pod = f"{pod_prefix}-0"
 
                 killed_target = leader_pod
-                print(f"[*] Killing active leader pod: {killed_target}")
+                killed_groups = sorted([gid for gid, owner in group_leaders.items() if owner == killed_target])
+                print(f"[*] Killing active leader pod: {killed_target} (leading groups={killed_groups})")
+                actual_kill_sec = round(time.time() - start_time, 2)
                 run_cmd(f"kubectl delete pod {killed_target} -n {namespace} --force --grace-period=0")
             else:
                 # System B: kill shard i mod 3
                 shard_idx = args.iteration % 3
                 killed_target = f"shardedkv-{shard_idx}"
                 print(f"[*] Killing shard pod: {killed_target}")
+                actual_kill_sec = round(time.time() - start_time, 2)
                 run_cmd(f"kubectl delete pod {killed_target} -n {namespace} --force --grace-period=0")
 
             killed = True
             print("!" * 80 + "\n")
 
-        time.sleep(1.0)
+        if elapsed >= total_sec:
+            phase = run_cmd(
+                f"kubectl get pod {trial_name} -n {namespace} -o jsonpath='{{.status.phase}}'",
+                check=False,
+            )
+            if phase in ("Succeeded", "Failed") or elapsed >= total_sec + 60:
+                break
+
+        time.sleep(0.5 if (not killed and elapsed >= t_kill_sec - 2) else 1.0)
 
     # 5. Extract logs and output CSV
     print(f"[*] Fetching benchmark logs from {trial_name}...")
@@ -210,7 +284,7 @@ def execute_trial(args):
     records = []
     for line in logs.splitlines():
         line = line.strip()
-        if not line or line.startswith("Sec") or line.startswith("-") or line.startswith("202"):
+        if not line or "|" not in line:
             continue
         parts = [p.strip() for p in line.split("|")]
         if len(parts) >= 8:
@@ -226,10 +300,14 @@ def execute_trial(args):
                 # Older load generators print only the combined stale count.
                 stale_window = int(parts[8]) if len(parts) >= 10 else 0
                 stale_after_ack = int(parts[9]) if len(parts) >= 10 else 0
+                timeouts = int(parts[10]) if len(parts) >= 13 else 0
+                errors = int(parts[11]) if len(parts) >= 13 else 0
+                pg_updates = int(parts[12]) if len(parts) >= 13 else 0
                 records.append({
                     "sec": sec, "sent": sent, "hits": hits, "misses": misses,
                     "hrt": hrt, "hr10": hr10, "pg_qs": pg_qs, "stale": stale,
-                    "stale_window": stale_window, "stale_after_ack": stale_after_ack
+                    "stale_window": stale_window, "stale_after_ack": stale_after_ack,
+                    "timeouts": timeouts, "errors": errors, "pg_updates": pg_updates,
                 })
             except ValueError:
                 continue
@@ -243,7 +321,14 @@ def execute_trial(args):
 
     # Write records to CSV
     with open(csv_file, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["sec", "sent", "hits", "misses", "hrt", "hr10", "pg_qs", "stale", "stale_window", "stale_after_ack"])
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "sec", "sent", "hits", "misses", "hrt", "hr10", "pg_qs",
+                "stale", "stale_window", "stale_after_ack",
+                "timeouts", "errors", "pg_updates",
+            ],
+        )
         writer.writeheader()
         writer.writerows(records)
     print(f"[✓] Saved per-second metrics to {csv_file}")
@@ -270,9 +355,9 @@ def execute_trial(args):
     recovery_sec = None
     for i, r in enumerate(post_kill_records):
         if r["hr10"] >= threshold:
-            # Check if next 30s stay above
+            # Check that a full 30s window stays above threshold
             window = post_kill_records[i : i + 30]
-            if len(window) >= 15 and all(w["hr10"] >= threshold for w in window):
+            if len(window) == 30 and all(w["hr10"] >= threshold for w in window):
                 recovery_sec = r["sec"]
                 break
 
@@ -293,7 +378,10 @@ def execute_trial(args):
         "system": system,
         "policy": policy,
         "rate": rate,
+        "seed": seed,
         "killed_target": killed_target,
+        "killed_groups": killed_groups,
+        "actual_kill_sec": actual_kill_sec,
         "hr_base": round(hr_base, 4),
         "q_base": round(q_base, 2),
         "q_extra": round(q_extra, 2),
