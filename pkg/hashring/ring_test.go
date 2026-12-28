@@ -42,3 +42,14 @@ func TestConsistentHashRingDeterminism(t *testing.T) {
 		require.Equal(t, ring1.GetShard(key), ring2.GetShard(key), "Rings must produce identical mapping")
 	}
 }
+
+func TestConsistentHashRingMemberOrderIndependence(t *testing.T) {
+	ring1 := NewRing([]string{"shard-0", "shard-1", "shard-2"}, DefaultVirtualNodes)
+	ring2 := NewRing([]string{"shard-2", "shard-0", "shard-1"}, DefaultVirtualNodes)
+
+	require.Equal(t, ring1.vnodes, ring2.vnodes)
+	for i := 0; i < 500; i++ {
+		key := fmt.Sprintf("order-key-%d", i)
+		require.Equal(t, ring1.GetShard(key), ring2.GetShard(key))
+	}
+}

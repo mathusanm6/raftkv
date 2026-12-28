@@ -47,6 +47,9 @@ func NewRing(members []string, virtualNodes int) *Ring {
 	}
 
 	sort.Slice(r.vnodes, func(i, j int) bool {
+		if r.vnodes[i].token == r.vnodes[j].token {
+			return r.vnodes[i].member < r.vnodes[j].member
+		}
 		return r.vnodes[i].token < r.vnodes[j].token
 	})
 

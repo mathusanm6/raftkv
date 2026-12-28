@@ -177,6 +177,25 @@ func TestColdStartTransitionByReadCount(t *testing.T) {
 	require.False(t, cold.IsInWarmup(), "Warmup should expire after 10,000 reads")
 }
 
+func TestColdStartEmptyKeyAndAddAfterExpiry(t *testing.T) {
+	now := time.Now()
+	clock := &mockClock{now: now}
+	cold := NewColdStartWrapper(NewLRU(), clock)
+	cold.StartColdStart([]string{"", "k1"})
+
+	// Empty string must be treated as a real tracked key, not a deleted sentinel.
+	require.Equal(t, []string{"", "k1"}, cold.SelectVictims(2))
+	cold.Remove("")
+	require.Equal(t, []string{"k1"}, cold.SelectVictims(2))
+
+	// Advance past deadline; Add must expire warmup rather than appending to applyOrder.
+	clock.Advance(ColdStartDuration + time.Second)
+	cold.Add("k2", 10)
+	require.False(t, cold.inWarmup)
+	require.Nil(t, cold.applyOrder)
+	require.Nil(t, cold.keyIndex)
+}
+
 func TestConcurrentAccessWithRaceDetector(t *testing.T) {
 	policies := []Policy{
 		NewLRU(),
