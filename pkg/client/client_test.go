@@ -504,3 +504,43 @@ func TestZipfGeneratorSmallN(t *testing.T) {
 		require.Less(t, idx, int64(2))
 	}
 }
+
+func TestRaftKVClientMaybeReconnectCooldownAndClose(t *testing.T) {
+	cl, err := NewRaftKVClient([]string{"127.0.0.1:1"}, nil)
+	require.NoError(t, err)
+
+	origConn := cl.conns["127.0.0.1:1"]
+	require.True(t, cl.maybeReconnect("127.0.0.1:1"))
+	newConn := cl.conns["127.0.0.1:1"]
+	require.NotSame(t, origConn, newConn)
+
+	// Immediate second reconnect is suppressed by reconnectCooldown.
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
+	require.Same(t, newConn, cl.conns["127.0.0.1:1"])
+
+	// After Close(), reconnect is a no-op even when cooldown has elapsed.
+	require.NoError(t, cl.Close())
+	cl.mu.Lock()
+	delete(cl.lastReconnect, "127.0.0.1:1")
+	cl.mu.Unlock()
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
+}
+
+func TestShardedKVClientMaybeReconnectCooldownAndClose(t *testing.T) {
+	cl, err := NewShardedKVClient([]string{"127.0.0.1:1"})
+	require.NoError(t, err)
+
+	origConn := cl.conns["127.0.0.1:1"]
+	require.True(t, cl.maybeReconnect("127.0.0.1:1"))
+	newConn := cl.conns["127.0.0.1:1"]
+	require.NotSame(t, origConn, newConn)
+
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
+	require.Same(t, newConn, cl.conns["127.0.0.1:1"])
+
+	require.NoError(t, cl.Close())
+	cl.mu.Lock()
+	delete(cl.lastReconnect, "127.0.0.1:1")
+	cl.mu.Unlock()
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
+}
