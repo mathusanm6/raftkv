@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -310,4 +313,49 @@ func TestMultiRaftKVClientRoutingAndRedirect(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, found)
 	}
+}
+
+func TestRaftKVClientSingleGroupLeaderTrackingAndCloseGuard(t *testing.T) {
+	cl, err := NewRaftKVClient([]string{"127.0.0.1:1", "127.0.0.1:2"}, nil)
+	require.NoError(t, err)
+
+	// Single-group mode receives LeaderHint/status under groupID="default".
+	cl.updateGroupLeader("default", "127.0.0.1:2")
+	_, addr := cl.getClient("")
+	require.Equal(t, "127.0.0.1:2", addr)
+
+	// Close prevents subsequent updateGroupLeader calls from adding connections.
+	require.NoError(t, cl.Close())
+	cl.updateGroupLeader("default", "127.0.0.1:9999")
+	cl.mu.RLock()
+	_, added := cl.conns["127.0.0.1:9999"]
+	cl.mu.RUnlock()
+	require.False(t, added)
+}
+
+func TestRaftKVClientSingleGroupStatusPolling(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"role":"leader","leader_address":"127.0.0.1:2","groups":{"default":{"role":"leader","leader_address":"127.0.0.1:2"}}}`))
+	}))
+	defer srv.Close()
+
+	httpAddr := strings.TrimPrefix(srv.URL, "http://")
+	cl, err := NewRaftKVClient([]string{"127.0.0.1:1", "127.0.0.1:2"}, []string{httpAddr})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	require.Eventually(t, func() bool {
+		_, addr := cl.getClient("")
+		return addr == "127.0.0.1:2"
+	}, 2*time.Second, 50*time.Millisecond)
+}
+
+func TestIsTransportError(t *testing.T) {
+	require.False(t, isTransportError(nil))
+	require.True(t, isTransportError(status.Error(codes.Unavailable, "down")))
+	require.False(t, isTransportError(status.Error(codes.DeadlineExceeded, "slow")))
+	require.False(t, isTransportError(status.Error(codes.Canceled, "canceled")))
+	require.False(t, isTransportError(status.Error(codes.FailedPrecondition, "not leader")))
+	require.True(t, isTransportError(errors.New("raw error")))
 }

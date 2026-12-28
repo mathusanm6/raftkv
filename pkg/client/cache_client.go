@@ -40,6 +40,7 @@ type RaftKVClient struct {
 	leaderAddr   string
 	ring         *hashring.Ring
 	groupLeaders map[string]string
+	closed       bool
 
 	stopCh    chan struct{}
 	closeOnce sync.Once
@@ -101,7 +102,10 @@ func (c *RaftKVClient) leaderPollLoop() {
 			for _, httpAddr := range c.httpAddrs {
 				url := fmt.Sprintf("http://%s/status", httpAddr)
 				resp, err := httpClient.Get(url)
-				if err == nil && resp.StatusCode == http.StatusOK {
+				if err != nil {
+					continue
+				}
+				if resp.StatusCode == http.StatusOK {
 					var st struct {
 						Role          string `json:"role"`
 						LeaderAddress string `json:"leader_address"`
@@ -121,8 +125,8 @@ func (c *RaftKVClient) leaderPollLoop() {
 							c.updateLeader(st.LeaderAddress)
 						}
 					}
-					_ = resp.Body.Close()
 				}
+				_ = resp.Body.Close()
 			}
 		}
 	}
@@ -151,6 +155,13 @@ func (c *RaftKVClient) getClient(groupID string) (raftkvv1.RaftKVClient, string)
 			return cl, c.leaderAddr
 		}
 	}
+	if groupID == "" {
+		if addr := c.groupLeaders["default"]; addr != "" {
+			if cl, ok := c.clients[addr]; ok {
+				return cl, addr
+			}
+		}
+	}
 	// Fallback to first available
 	for addr, cl := range c.clients {
 		return cl, addr
@@ -164,19 +175,6 @@ func (c *RaftKVClient) getClientByAddr(addr string) raftkvv1.RaftKVClient {
 	return c.clients[addr]
 }
 
-func (c *RaftKVClient) reconnect(addr string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if conn, ok := c.conns[addr]; ok {
-		_ = conn.Close()
-	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err == nil {
-		c.conns[addr] = conn
-		c.clients[addr] = raftkvv1.NewRaftKVClient(conn)
-	}
-}
-
 func (c *RaftKVClient) updateLeader(leaderAddr string) {
 	c.updateGroupLeader("", leaderAddr)
 }
@@ -188,9 +186,14 @@ func (c *RaftKVClient) updateGroupLeader(groupID, leaderAddr string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return
+	}
+
 	if groupID != "" {
 		c.groupLeaders[groupID] = leaderAddr
-	} else {
+	}
+	if c.ring == nil || groupID == "" {
 		c.leaderAddr = leaderAddr
 	}
 	if _, ok := c.clients[leaderAddr]; !ok {
@@ -224,7 +227,7 @@ func isTransportError(err error) bool {
 	if !ok {
 		return true
 	}
-	return st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded || st.Code() == codes.Canceled
+	return st.Code() == codes.Unavailable
 }
 
 func (c *RaftKVClient) doWithRedirect(groupID string, fn func(raftkvv1.RaftKVClient) error) error {
@@ -238,6 +241,8 @@ func (c *RaftKVClient) doWithRedirect(groupID string, fn func(raftkvv1.RaftKVCli
 		return nil
 	}
 
+	failedAddr := addr
+
 	// 1. Follower redirection via LeaderHint
 	if hintGroup, newLeader := extractLeaderHint(err); newLeader != "" {
 		targetGroup := groupID
@@ -250,14 +255,15 @@ func (c *RaftKVClient) doWithRedirect(groupID string, fn func(raftkvv1.RaftKVCli
 			if err == nil {
 				return nil
 			}
+			failedAddr = newLeader
 		}
 	}
 
-	// 2. Transport error: reconnect and failover across alternative nodes
+	// 2. Transport error: fail over across alternative nodes without tearing
+	// down the shared gRPC connection (gRPC manages channel reconnection natively).
 	if isTransportError(err) {
-		c.reconnect(addr)
 		for _, altAddr := range c.nodeAddrs {
-			if altAddr == addr {
+			if altAddr == failedAddr {
 				continue
 			}
 			altClient := c.getClientByAddr(altAddr)
@@ -336,6 +342,7 @@ func (c *RaftKVClient) Close() error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
+		c.closed = true
 		for _, conn := range c.conns {
 			_ = conn.Close()
 		}
