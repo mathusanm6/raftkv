@@ -343,3 +343,52 @@ func TestMultiGroupGRPCAndHTTPServer(t *testing.T) {
 	require.Equal(t, "follower", statusObj.Groups["shard-1"].Role)
 	require.Equal(t, "node-1", statusObj.Groups["shard-1"].LeaderID)
 }
+
+func TestGRPCServerMapErrorNotLeaderNeverNil(t *testing.T) {
+	node := &mockRaft{
+		isLeader: true, // Simulate node regaining leadership between failure and mapError
+		term:     4,
+		leaderID: "node-0",
+	}
+	g := &raftnode.GroupContext{GroupID: "default", Node: node}
+	s := &GRPCServer{peers: mockResolver{}}
+
+	for _, err := range []error{raftnode.ErrNotLeader, raft.ErrNotLeader} {
+		mapped := s.mapError(g, err)
+		require.Error(t, mapped, "mapError must never return nil for %v", err)
+		st, ok := status.FromError(mapped)
+		require.True(t, ok)
+		require.Equal(t, codes.FailedPrecondition, st.Code())
+		details := st.Details()
+		require.Len(t, details, 1)
+		hint, ok := details[0].(*raftkvv1.LeaderHint)
+		require.True(t, ok)
+		require.Equal(t, "default", hint.GroupId)
+		require.Empty(t, hint.LeaderId, "must not point client back at self when Role==Leader")
+	}
+}
+
+func TestHTTPServerResetPolicyRepopulatesStoreKeys(t *testing.T) {
+	store := cache.NewStore()
+	store.ApplySet("k1", "v1", 1, 1)
+	store.ApplySet("k2", "v2", 1, 2)
+	lru := eviction.NewLRU()
+	lru.Add("k1", 0)
+	lru.Add("k2", 0)
+	lru.RecordAccess("k1")
+
+	mockNode := &mockRaft{
+		isLeader: true,
+		term:     2,
+		leaderID: "node-0",
+	}
+	httpSvc := NewHTTPServer(mockNode, store, lru, mockResolver{})
+
+	req := httptest.NewRequest(http.MethodPost, "/debug/reset-policy", nil)
+	rec := httptest.NewRecorder()
+	httpSvc.Handler().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	require.Equal(t, 2, lru.Len(), "reset-policy must repopulate keys present in store")
+	require.Equal(t, []string{"k1", "k2"}, lru.SelectVictims(2))
+}

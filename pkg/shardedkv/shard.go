@@ -111,6 +111,11 @@ func (s *Shard) Set(_ context.Context, key, value string, version int64) error {
 				{Key: victimKey, Version: vVer},
 			}, s.applySeq)
 			_ = vVal
+			// If we evicted the key being updated, ApplySet will insert the full entryBytes.
+			if exists && victimKey == key {
+				exists = false
+				netBytesIncrease = entryBytes
+			}
 		}
 		s.eviction.Remove(victimKey)
 	}

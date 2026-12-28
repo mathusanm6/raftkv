@@ -20,6 +20,13 @@ type ZipfGenerator struct {
 
 // NewZipfGenerator initializes a Zipfian generator for n items with skew theta.
 func NewZipfGenerator(n int64, theta float64, seed int64) *ZipfGenerator {
+	if n < 1 {
+		n = 1
+	}
+	if theta <= 0 || theta >= 1 || math.IsNaN(theta) || math.IsInf(theta, 0) {
+		theta = 0.9
+	}
+
 	rng := rand.New(rand.NewSource(seed))
 
 	// Precompute zeta(n, theta)
@@ -28,9 +35,12 @@ func NewZipfGenerator(n int64, theta float64, seed int64) *ZipfGenerator {
 		zetan += 1.0 / math.Pow(float64(i), theta)
 	}
 
-	zeta2 := 1.0 + 1.0/math.Pow(2.0, theta)
-	alpha := 1.0 / (1.0 - theta)
-	eta := (1.0 - math.Pow(2.0/float64(n), 1.0-theta)) / (1.0 - zeta2/zetan)
+	var alpha, eta float64
+	if n > 2 {
+		zeta2 := 1.0 + 1.0/math.Pow(2.0, theta)
+		alpha = 1.0 / (1.0 - theta)
+		eta = (1.0 - math.Pow(2.0/float64(n), 1.0-theta)) / (1.0 - zeta2/zetan)
+	}
 
 	return &ZipfGenerator{
 		rng:   rng,
@@ -44,6 +54,10 @@ func NewZipfGenerator(n int64, theta float64, seed int64) *ZipfGenerator {
 
 // Next returns a random key index in [0, n-1] following the Zipfian distribution.
 func (z *ZipfGenerator) Next() int64 {
+	if z.n <= 1 {
+		return 0
+	}
+
 	z.mu.Lock()
 	u := z.rng.Float64()
 	z.mu.Unlock()
@@ -52,7 +66,7 @@ func (z *ZipfGenerator) Next() int64 {
 	if uz < 1.0 {
 		return 0
 	}
-	if uz < 1.0+math.Pow(0.5, z.theta) {
+	if z.n == 2 || uz < 1.0+math.Pow(0.5, z.theta) {
 		return 1
 	}
 

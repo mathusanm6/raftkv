@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -310,4 +313,234 @@ func TestMultiRaftKVClientRoutingAndRedirect(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, found)
 	}
+}
+
+func TestRaftKVClientSingleGroupLeaderTrackingAndCloseGuard(t *testing.T) {
+	cl, err := NewRaftKVClient([]string{"127.0.0.1:1", "127.0.0.1:2"}, nil)
+	require.NoError(t, err)
+
+	// Single-group mode receives LeaderHint/status under groupID="default".
+	cl.updateGroupLeader("default", "127.0.0.1:2")
+	_, addr := cl.getClient("")
+	require.Equal(t, "127.0.0.1:2", addr)
+
+	// Close prevents subsequent updateGroupLeader calls from adding connections.
+	require.NoError(t, cl.Close())
+	cl.updateGroupLeader("default", "127.0.0.1:9999")
+	cl.mu.RLock()
+	_, added := cl.conns["127.0.0.1:9999"]
+	cl.mu.RUnlock()
+	require.False(t, added)
+}
+
+func TestRaftKVClientSingleGroupStatusPolling(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"role":"leader","leader_address":"127.0.0.1:2","groups":{"default":{"role":"leader","leader_address":"127.0.0.1:2"}}}`))
+	}))
+	defer srv.Close()
+
+	httpAddr := strings.TrimPrefix(srv.URL, "http://")
+	cl, err := NewRaftKVClient([]string{"127.0.0.1:1", "127.0.0.1:2"}, []string{httpAddr})
+	require.NoError(t, err)
+	defer cl.Close()
+
+	require.Eventually(t, func() bool {
+		_, addr := cl.getClient("")
+		return addr == "127.0.0.1:2"
+	}, 2*time.Second, 50*time.Millisecond)
+}
+
+func TestIsTransportError(t *testing.T) {
+	require.False(t, isTransportError(nil))
+	require.True(t, isTransportError(status.Error(codes.Unavailable, "down")))
+	require.False(t, isTransportError(status.Error(codes.DeadlineExceeded, "slow")))
+	require.False(t, isTransportError(status.Error(codes.Canceled, "canceled")))
+	require.False(t, isTransportError(status.Error(codes.FailedPrecondition, "not leader")))
+	require.True(t, isTransportError(errors.New("raw error")))
+}
+
+type hookCacheClient struct {
+	getFn func(ctx context.Context, key string) (string, int64, bool, error)
+	setFn func(ctx context.Context, key, value string, version int64) error
+	delFn func(ctx context.Context, key string, version int64) error
+}
+
+func (h *hookCacheClient) Get(ctx context.Context, key string) (string, int64, bool, error) {
+	if h.getFn != nil {
+		return h.getFn(ctx, key)
+	}
+	return "", 0, false, nil
+}
+func (h *hookCacheClient) Set(ctx context.Context, key, value string, version int64) error {
+	if h.setFn != nil {
+		return h.setFn(ctx, key, value, version)
+	}
+	return nil
+}
+func (h *hookCacheClient) Delete(ctx context.Context, key string, version int64) error {
+	if h.delFn != nil {
+		return h.delFn(ctx, key, version)
+	}
+	return nil
+}
+func (h *hookCacheClient) Close() error { return nil }
+
+func TestCacheAsideCountsGRPCDeadlineExceededAsTimeout(t *testing.T) {
+	db := NewMockDB()
+	db.SetInitial("k1", "v1", 1)
+	cache := &hookCacheClient{
+		getFn: func(ctx context.Context, key string) (string, int64, bool, error) {
+			return "", 0, false, status.Error(codes.DeadlineExceeded, "timed out")
+		},
+	}
+
+	c := NewCacheAsideClient(cache, db, NewStaleTracker())
+	defer c.Close()
+
+	res := c.Read(context.Background(), "k1")
+	require.NoError(t, res.Err)
+	require.False(t, res.IsHit)
+
+	m := c.Metrics()
+	require.Equal(t, int64(1), m.CacheTimeouts)
+	require.Equal(t, int64(0), m.CacheErrors)
+}
+
+func TestStaleTrackerPreservesPriorAckAndBaseline(t *testing.T) {
+	st := NewStaleTracker()
+	st.RecordDBWrite("k1", 2)
+	st.MarkDeleteAcknowledged("k1", 2)
+	// Newer unacked write must NOT wipe v2 acknowledgement.
+	st.RecordDBWrite("k1", 3)
+
+	isStale, afterAck := st.CheckStale("k1", 1)
+	require.True(t, isStale)
+	require.True(t, afterAck, "v1 < acked v2 must remain stale after ack even when v3 is unacked")
+
+	isStale, afterAck = st.CheckStale("k1", 2)
+	require.True(t, isStale)
+	require.False(t, afterAck, "v2 == acked v2 while v3 is unacked is stale in window")
+
+	// Concurrent Read started before Write's delete ack must NOT be marked afterAck.
+	tracker := NewStaleTracker()
+	db := NewMockDB()
+	db.SetInitial("k1", "v1", 1)
+	cache := &hookCacheClient{
+		getFn: func(ctx context.Context, key string) (string, int64, bool, error) {
+			// Simulate write+delete ack completing during Get.
+			tracker.RecordDBWrite(key, 2)
+			tracker.MarkDeleteAcknowledged(key, 2)
+			return "v1", 1, true, nil
+		},
+	}
+	c := NewCacheAsideClient(cache, db, tracker)
+	defer c.Close()
+
+	res := c.Read(context.Background(), "k1")
+	require.True(t, res.IsHit)
+	require.True(t, res.IsStale)
+	require.False(t, res.IsStaleAfterAck)
+}
+
+func TestCacheAsideBoundedBackfillAndShutdown(t *testing.T) {
+	db := NewMockDB()
+	db.SetInitial("k1", "v1", 1)
+	canceled := make(chan struct{}, backfillWorkers)
+	cache := &hookCacheClient{
+		setFn: func(ctx context.Context, key, value string, version int64) error {
+			<-ctx.Done()
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+			return ctx.Err()
+		},
+	}
+
+	c := NewCacheAsideClient(cache, db, NewStaleTracker())
+	// Saturate beyond backfillWorkers + backfillQueueSize without spawning unbounded goroutines or blocking.
+	for i := 0; i < backfillWorkers+backfillQueueSize+50; i++ {
+		_ = c.Read(context.Background(), "k1")
+	}
+
+	require.NoError(t, c.Close())
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected Close to cancel in-flight backfill Set context")
+	}
+}
+
+func TestLoadGeneratorRateGuardAndSentMetric(t *testing.T) {
+	db := NewMockDB()
+	db.SetInitial(FormatKey(0), "v", 1)
+	db.SetInitial(FormatKey(1), "v", 1)
+	aside := NewCacheAsideClient(&hookCacheClient{}, db, NewStaleTracker())
+	defer aside.Close()
+
+	bad := NewLoadGenerator(aside, LoadGenConfig{TargetRate: 0, Duration: 100 * time.Millisecond, KeyCount: 2})
+	require.Error(t, bad.Run(context.Background(), nil))
+
+	lg := NewLoadGenerator(aside, LoadGenConfig{TargetRate: 20, Duration: 1100 * time.Millisecond, KeyCount: 2, Seed: 42})
+	var stats []PerSecondStats
+	require.NoError(t, lg.Run(context.Background(), func(s PerSecondStats) {
+		stats = append(stats, s)
+	}))
+	require.NotEmpty(t, stats)
+	require.Greater(t, stats[0].RequestsSent, int64(0))
+}
+
+func TestZipfGeneratorSmallN(t *testing.T) {
+	z1 := NewZipfGenerator(1, 0.9, 1)
+	for i := 0; i < 20; i++ {
+		require.Equal(t, int64(0), z1.Next())
+	}
+
+	z2 := NewZipfGenerator(2, 0.9, 1)
+	for i := 0; i < 50; i++ {
+		idx := z2.Next()
+		require.GreaterOrEqual(t, idx, int64(0))
+		require.Less(t, idx, int64(2))
+	}
+}
+
+func TestRaftKVClientMaybeReconnectCooldownAndClose(t *testing.T) {
+	cl, err := NewRaftKVClient([]string{"127.0.0.1:1"}, nil)
+	require.NoError(t, err)
+
+	origConn := cl.conns["127.0.0.1:1"]
+	require.True(t, cl.maybeReconnect("127.0.0.1:1"))
+	newConn := cl.conns["127.0.0.1:1"]
+	require.NotSame(t, origConn, newConn)
+
+	// Immediate second reconnect is suppressed by reconnectCooldown.
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
+	require.Same(t, newConn, cl.conns["127.0.0.1:1"])
+
+	// After Close(), reconnect is a no-op even when cooldown has elapsed.
+	require.NoError(t, cl.Close())
+	cl.mu.Lock()
+	delete(cl.lastReconnect, "127.0.0.1:1")
+	cl.mu.Unlock()
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
+}
+
+func TestShardedKVClientMaybeReconnectCooldownAndClose(t *testing.T) {
+	cl, err := NewShardedKVClient([]string{"127.0.0.1:1"})
+	require.NoError(t, err)
+
+	origConn := cl.conns["127.0.0.1:1"]
+	require.True(t, cl.maybeReconnect("127.0.0.1:1"))
+	newConn := cl.conns["127.0.0.1:1"]
+	require.NotSame(t, origConn, newConn)
+
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
+	require.Same(t, newConn, cl.conns["127.0.0.1:1"])
+
+	require.NoError(t, cl.Close())
+	cl.mu.Lock()
+	delete(cl.lastReconnect, "127.0.0.1:1")
+	cl.mu.Unlock()
+	require.False(t, cl.maybeReconnect("127.0.0.1:1"))
 }

@@ -97,7 +97,7 @@ for target in raftkv shardedkv loadgen; do
 done
 
 echo "==> Updating GKE Kustomize image references..."
-sed -i.bak "s|us-central1-docker.pkg.dev/YOUR_PROJECT_ID/raftkv|${REGISTRY}|g" "${SCRIPT_DIR}/kustomization.yaml"
+sed -i.bak -E "s|[a-z0-9-]+-docker\.pkg\.dev/[^/]+/[^/]+|${REGISTRY}|g" "${SCRIPT_DIR}/kustomization.yaml"
 rm -f "${SCRIPT_DIR}/kustomization.yaml.bak"
 
 echo "==> Applying GKE manifests..."

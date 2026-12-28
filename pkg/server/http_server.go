@@ -3,7 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
-	"strings"
+	"sort"
 
 	"github.com/jathurchan/raft/raft"
 	"github.com/jathurchan/raft/types"
@@ -187,15 +187,19 @@ func (s *HTTPServer) handleResetPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Security: Only allow localhost or benchmark callers
-	remote := r.RemoteAddr
-	if !strings.HasPrefix(remote, "127.0.0.1:") && !strings.HasPrefix(remote, "[::1]:") && !strings.HasPrefix(remote, "localhost:") {
-		// In k8s benchmark environment, loadgen pod is permitted
-	}
-
 	for _, g := range s.groups.Groups() {
-		if g.Eviction != nil {
-			g.Eviction.Reset()
+		if g.Eviction == nil {
+			continue
+		}
+		g.Eviction.Reset()
+		if g.Store != nil {
+			entries := g.Store.Entries()
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].ApplyIndex < entries[j].ApplyIndex
+			})
+			for _, e := range entries {
+				g.Eviction.Add(e.Key, 0)
+			}
 		}
 	}
 

@@ -12,7 +12,7 @@ patches:
       kind: StatefulSet
       name: postgres
     patch: |-
-      - op: replace
+      - op: add
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: standard
       - op: replace
@@ -23,7 +23,7 @@ patches:
       kind: StatefulSet
       name: raftkv
     patch: |-
-      - op: replace
+      - op: add
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: standard
       - op: replace
@@ -34,7 +34,7 @@ patches:
       kind: StatefulSet
       name: multiraftkv
     patch: |-
-      - op: replace
+      - op: add
         path: /spec/volumeClaimTemplates/0/spec/storageClassName
         value: standard
       - op: replace

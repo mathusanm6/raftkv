@@ -62,24 +62,27 @@ func (s *GRPCServer) resolveGroup(groupID string) (*raftnode.GroupContext, error
 func (s *GRPCServer) checkLeader(g *raftnode.GroupContext) error {
 	statusObj := g.Node.Status()
 	if statusObj.Role != types.RoleLeader {
-		leaderID := string(statusObj.LeaderID)
-		var leaderAddr string
-		if s.peers != nil && leaderID != "" {
-			leaderAddr = s.peers.ResolveClientAddress(statusObj.LeaderID)
-		}
-
-		st := status.New(codes.FailedPrecondition, "request sent to non-leader replica")
-		stWithDetails, err := st.WithDetails(&raftkvv1.LeaderHint{
-			LeaderId:      leaderID,
-			LeaderAddress: leaderAddr,
-			GroupId:       g.GroupID,
-		})
-		if err == nil {
-			return stWithDetails.Err()
-		}
-		return st.Err()
+		return s.notLeaderError(g, statusObj)
 	}
 	return nil
+}
+
+func (s *GRPCServer) notLeaderError(g *raftnode.GroupContext, statusObj types.RaftStatus) error {
+	st := status.New(codes.FailedPrecondition, "request sent to non-leader replica")
+	hint := &raftkvv1.LeaderHint{
+		GroupId: g.GroupID,
+	}
+	if statusObj.Role != types.RoleLeader && statusObj.LeaderID != "" {
+		hint.LeaderId = string(statusObj.LeaderID)
+		if s.peers != nil {
+			hint.LeaderAddress = s.peers.ResolveClientAddress(statusObj.LeaderID)
+		}
+	}
+	stWithDetails, err := st.WithDetails(hint)
+	if err == nil {
+		return stWithDetails.Err()
+	}
+	return st.Err()
 }
 
 // Get serves a linearizable read query.
@@ -168,8 +171,8 @@ func (s *GRPCServer) mapError(g *raftnode.GroupContext, err error) error {
 	if errors.Is(err, raftnode.ErrResourceExhausted) {
 		return status.Error(codes.ResourceExhausted, "cache memory hard limit reached")
 	}
-	if errors.Is(err, raftnode.ErrNotLeader) {
-		return s.checkLeader(g)
+	if errors.Is(err, raftnode.ErrNotLeader) || errors.Is(err, raft.ErrNotLeader) {
+		return s.notLeaderError(g, g.Node.Status())
 	}
 	if errors.Is(err, raftnode.ErrUnavailable) || errors.Is(err, raft.ErrUnavailable) {
 		return status.Error(codes.Unavailable, "leader election in progress or term not ready")

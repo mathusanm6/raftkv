@@ -21,6 +21,11 @@ const (
 	ColdStartReadLimit = 10000
 )
 
+type coldStartSlot struct {
+	key   string
+	alive bool
+}
+
 // ColdStartWrapper decorates any Policy to handle the post-election cold-start phase.
 // During the first 30 seconds or 10,000 reads, it evicts oldest-first by apply index,
 // while simultaneously allowing the underlying policy to accumulate popularity data.
@@ -33,7 +38,7 @@ type ColdStartWrapper struct {
 	warmupDeadline time.Time
 	readCount      int
 
-	applyOrder []string
+	applyOrder []coldStartSlot
 	keyIndex   map[string]int // key -> index in applyOrder
 }
 
@@ -60,11 +65,10 @@ func (c *ColdStartWrapper) StartColdStart(keysInApplyOrder []string) {
 	c.warmupDeadline = c.clock.Now().Add(ColdStartDuration)
 	c.readCount = 0
 
-	c.applyOrder = make([]string, len(keysInApplyOrder))
-	copy(c.applyOrder, keysInApplyOrder)
-
+	c.applyOrder = make([]coldStartSlot, len(keysInApplyOrder))
 	c.keyIndex = make(map[string]int, len(keysInApplyOrder))
-	for i, k := range c.applyOrder {
+	for i, k := range keysInApplyOrder {
+		c.applyOrder[i] = coldStartSlot{key: k, alive: true}
 		c.keyIndex[k] = i
 		c.underlying.Add(k, 0)
 	}
@@ -109,10 +113,11 @@ func (c *ColdStartWrapper) Add(key string, sizeBytes int64) {
 
 	c.underlying.Add(key, sizeBytes)
 
+	c.checkWarmupExpiryLocked()
 	if c.inWarmup {
 		if _, exists := c.keyIndex[key]; !exists {
 			c.keyIndex[key] = len(c.applyOrder)
-			c.applyOrder = append(c.applyOrder, key)
+			c.applyOrder = append(c.applyOrder, coldStartSlot{key: key, alive: true})
 		}
 	}
 }
@@ -127,8 +132,8 @@ func (c *ColdStartWrapper) Remove(key string) {
 	if c.inWarmup {
 		if idx, exists := c.keyIndex[key]; exists {
 			delete(c.keyIndex, key)
-			// Fast removal from slice: mark as empty or rebuild if needed
-			c.applyOrder[idx] = ""
+			c.applyOrder[idx].alive = false
+			c.applyOrder[idx].key = ""
 		}
 	}
 }
@@ -150,10 +155,9 @@ func (c *ColdStartWrapper) SelectVictims(n int) []string {
 	}
 
 	victims := make([]string, 0, n)
-	// Iterate through applyOrder and gather non-empty keys
-	for _, k := range c.applyOrder {
-		if k != "" {
-			victims = append(victims, k)
+	for _, slot := range c.applyOrder {
+		if slot.alive {
+			victims = append(victims, slot.key)
 			if len(victims) == n {
 				break
 			}

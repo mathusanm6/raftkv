@@ -139,6 +139,12 @@ func (s *Store) ApplyDelete(key string, version int64, applyIndex uint64) bool {
 // Entries are removed ONLY IF their stored version matches item.Version.
 // This prevents evicting a key that was concurrently updated to a newer version.
 func (s *Store) ApplyEvict(items []*raftkvv1.EvictItem, applyIndex uint64) int {
+	return len(s.ApplyEvictKeys(items, applyIndex))
+}
+
+// ApplyEvictKeys applies an EVICT batch and returns the keys that were actually removed
+// (those whose stored version matched item.Version).
+func (s *Store) ApplyEvictKeys(items []*raftkvv1.EvictItem, applyIndex uint64) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -146,14 +152,14 @@ func (s *Store) ApplyEvict(items []*raftkvv1.EvictItem, applyIndex uint64) int {
 		s.lastApplied = applyIndex
 	}
 
-	evicted := 0
+	var evicted []string
 	for _, item := range items {
 		if existing, ok := s.data[item.Key]; ok {
 			if existing.Version == item.Version {
 				bytes := EntryAccountedBytes(existing.Key, existing.Value)
 				delete(s.data, item.Key)
 				s.mem.AddEntryBytes(-bytes)
-				evicted++
+				evicted = append(evicted, item.Key)
 			}
 		}
 	}
@@ -208,34 +214,42 @@ func (s *Store) Entries() []*Entry {
 }
 
 // Snapshot captures a full, consistent point-in-time snapshot.
+// Only entry pointer copies and metadata reads hold RLock; protobuf struct
+// allocation runs after releasing the lock (Entry values are immutable).
 func (s *Store) Snapshot() (*raftkvv1.SnapshotData, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	entries := make([]*raftkvv1.SnapshotEntry, 0, len(s.data))
+	rawEntries := make([]*Entry, 0, len(s.data))
 	for _, e := range s.data {
-		entries = append(entries, &raftkvv1.SnapshotEntry{
+		rawEntries = append(rawEntries, e)
+	}
+	tombstoneRecords := s.tombstones.Records()
+	lastApplied := s.lastApplied
+	entryBytes := s.mem.EntryBytes()
+	s.mu.RUnlock()
+
+	entries := make([]*raftkvv1.SnapshotEntry, len(rawEntries))
+	for i, e := range rawEntries {
+		entries[i] = &raftkvv1.SnapshotEntry{
 			Key:        e.Key,
 			Value:      e.Value,
 			Version:    e.Version,
 			ApplyIndex: e.ApplyIndex,
-		})
+		}
 	}
 
-	tombstoneRecords := s.tombstones.Records()
-	tombstones := make([]*raftkvv1.SnapshotTombstone, 0, len(tombstoneRecords))
-	for _, t := range tombstoneRecords {
-		tombstones = append(tombstones, &raftkvv1.SnapshotTombstone{
+	tombstones := make([]*raftkvv1.SnapshotTombstone, len(tombstoneRecords))
+	for i, t := range tombstoneRecords {
+		tombstones[i] = &raftkvv1.SnapshotTombstone{
 			Key:     t.Key,
 			Version: t.Version,
-		})
+		}
 	}
 
 	return &raftkvv1.SnapshotData{
 		Entries:          entries,
 		Tombstones:       tombstones,
-		LastAppliedIndex: s.lastApplied,
-		AccountedBytes:   s.mem.EntryBytes(),
+		LastAppliedIndex: lastApplied,
+		AccountedBytes:   entryBytes,
 	}, nil
 }
 

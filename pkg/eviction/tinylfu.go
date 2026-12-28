@@ -2,6 +2,8 @@ package eviction
 
 import (
 	"container/list"
+	"encoding/binary"
+	"fmt"
 	"hash/fnv"
 	"sync"
 )
@@ -89,7 +91,6 @@ type WTinyLFU struct {
 	mu sync.Mutex
 
 	windowCap    int
-	probationCap int
 	protectedCap int
 
 	window    *list.List
@@ -106,6 +107,7 @@ const (
 	locWindow    = 0
 	locProbation = 1
 	locProtected = 2
+	cmsMagic     = "CMS1"
 )
 
 // NewWTinyLFU creates a new W-TinyLFU eviction policy configured for the given capacity.
@@ -128,7 +130,6 @@ func NewWTinyLFU(capacity int) *WTinyLFU {
 
 	return &WTinyLFU{
 		windowCap:    windowCap,
-		probationCap: probationCap,
 		protectedCap: protectedCap,
 		window:       list.New(),
 		probation:    list.New(),
@@ -237,7 +238,7 @@ func (w *WTinyLFU) Remove(key string) {
 }
 
 // SelectVictims selects up to n candidate keys by comparing window victims against
-// probation victims using the TinyLFU frequency sketch.
+// probation (then protected) victims using the TinyLFU frequency sketch in O(n) time.
 func (w *WTinyLFU) SelectVictims(n int) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -246,56 +247,48 @@ func (w *WTinyLFU) SelectVictims(n int) []string {
 		return nil
 	}
 
-	victims := make([]string, 0, n)
-	// We simulate eviction candidates without mutating the actual data structures
-	// until Remove is invoked by Apply.
-	excluded := make(map[string]bool)
+	limit := n
+	if limit > len(w.elements) {
+		limit = len(w.elements)
+	}
+	victims := make([]string, 0, limit)
 
-	for len(victims) < n && len(excluded) < len(w.elements) {
-		// Find window candidate
-		var windowVictim string
-		for elem := w.window.Back(); elem != nil; elem = elem.Prev() {
-			k := elem.Value.(string)
-			if !excluded[k] {
-				windowVictim = k
-				break
-			}
+	windowElem := w.window.Back()
+	probElem := w.probation.Back()
+	protElem := w.protected.Back()
+
+	for len(victims) < limit {
+		var mainElem *list.Element
+		mainFromProb := false
+		if probElem != nil {
+			mainElem = probElem
+			mainFromProb = true
+		} else if protElem != nil {
+			mainElem = protElem
 		}
 
-		// Find main (probation, then protected) candidate
-		var mainVictim string
-		for elem := w.probation.Back(); elem != nil; elem = elem.Prev() {
-			k := elem.Value.(string)
-			if !excluded[k] {
-				mainVictim = k
-				break
-			}
-		}
-		if mainVictim == "" {
-			for elem := w.protected.Back(); elem != nil; elem = elem.Prev() {
-				k := elem.Value.(string)
-				if !excluded[k] {
-					mainVictim = k
-					break
-				}
-			}
-		}
-
-		if windowVictim == "" && mainVictim == "" {
+		if windowElem == nil && mainElem == nil {
 			break
 		}
 
-		if windowVictim != "" && mainVictim == "" {
-			victims = append(victims, windowVictim)
-			excluded[windowVictim] = true
+		if windowElem != nil && mainElem == nil {
+			victims = append(victims, windowElem.Value.(string))
+			windowElem = windowElem.Prev()
 			continue
 		}
 
-		if windowVictim == "" && mainVictim != "" {
-			victims = append(victims, mainVictim)
-			excluded[mainVictim] = true
+		if windowElem == nil && mainElem != nil {
+			victims = append(victims, mainElem.Value.(string))
+			if mainFromProb {
+				probElem = probElem.Prev()
+			} else {
+				protElem = protElem.Prev()
+			}
 			continue
 		}
+
+		windowVictim := windowElem.Value.(string)
+		mainVictim := mainElem.Value.(string)
 
 		// Both exist: compare frequencies via TinyLFU admission
 		wFreq := w.sketch.Estimate(windowVictim)
@@ -304,15 +297,59 @@ func (w *WTinyLFU) SelectVictims(n int) []string {
 		if wFreq > mFreq {
 			// Window candidate wins admission; main victim is evicted
 			victims = append(victims, mainVictim)
-			excluded[mainVictim] = true
+			if mainFromProb {
+				probElem = probElem.Prev()
+			} else {
+				protElem = protElem.Prev()
+			}
 		} else {
 			// Main victim wins; window candidate is evicted
 			victims = append(victims, windowVictim)
-			excluded[windowVictim] = true
+			windowElem = windowElem.Prev()
 		}
 	}
 
 	return victims
+}
+
+// MarshalState serializes the Count-Min Sketch state:
+// [4B magic "CMS1"][4B uint32 additions][4B uint32 tableLen][tableLen bytes].
+func (w *WTinyLFU) MarshalState() ([]byte, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	tableLen := len(w.sketch.table)
+	buf := make([]byte, 12+tableLen)
+	copy(buf[0:4], cmsMagic)
+	binary.BigEndian.PutUint32(buf[4:8], uint32(w.sketch.additions))
+	binary.BigEndian.PutUint32(buf[8:12], uint32(tableLen))
+	copy(buf[12:], w.sketch.table)
+	return buf, nil
+}
+
+// UnmarshalState restores the Count-Min Sketch state previously returned by MarshalState.
+func (w *WTinyLFU) UnmarshalState(data []byte) error {
+	if len(data) < 12 {
+		return fmt.Errorf("invalid WTinyLFU sketch state: length %d", len(data))
+	}
+	if string(data[0:4]) != cmsMagic {
+		return fmt.Errorf("invalid WTinyLFU sketch magic: %q", string(data[0:4]))
+	}
+	additions := int(binary.BigEndian.Uint32(data[4:8]))
+	tableLen := int(binary.BigEndian.Uint32(data[8:12]))
+	if len(data) != 12+tableLen {
+		return fmt.Errorf("invalid WTinyLFU sketch payload length: got %d want %d", len(data), 12+tableLen)
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if tableLen != len(w.sketch.table) {
+		return fmt.Errorf("incompatible WTinyLFU sketch size: got %d want %d", tableLen, len(w.sketch.table))
+	}
+	copy(w.sketch.table, data[12:])
+	w.sketch.additions = additions
+	return nil
 }
 
 // Reset clears all segments, elements, and frequency sketch.

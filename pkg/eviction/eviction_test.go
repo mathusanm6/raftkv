@@ -92,6 +92,41 @@ func TestWTinyLFUEviction(t *testing.T) {
 	require.Equal(t, []string{"cold"}, victims)
 }
 
+func TestWTinyLFUSelectMultipleVictimsAndSketchSnapshot(t *testing.T) {
+	w := NewWTinyLFU(100)
+	// Fill window and spill into probation
+	w.Add("hot", 100)
+	w.Add("cold1", 100)
+	w.Add("cold2", 100)
+	w.Add("cold3", 100)
+	for i := 0; i < 12; i++ {
+		w.RecordAccess("hot")
+	}
+
+	victims := w.SelectVictims(3)
+	require.Len(t, victims, 3)
+	require.NotContains(t, victims, "hot")
+
+	allVictims := w.SelectVictims(10)
+	require.Len(t, allVictims, 4)
+
+	state, err := w.MarshalState()
+	require.NoError(t, err)
+
+	restored := NewWTinyLFU(100)
+	restored.Add("cold1", 100)
+	restored.Add("cold2", 100)
+	restored.Add("cold3", 100)
+	restored.Add("hot", 100)
+	// Without the sketch, window candidate "hot" ties "cold1" and gets evicted first.
+	require.Equal(t, []string{"hot"}, restored.SelectVictims(1))
+	require.NoError(t, restored.UnmarshalState(state))
+	// With the sketch restored, "hot" beats "cold1".
+	require.Equal(t, []string{"cold1"}, restored.SelectVictims(1))
+	require.Error(t, restored.UnmarshalState([]byte("bad")))
+	require.Error(t, NewWTinyLFU(5000).UnmarshalState(state))
+}
+
 func TestColdStartTransitionByTime(t *testing.T) {
 	now := time.Now()
 	clock := &mockClock{now: now}
@@ -140,6 +175,25 @@ func TestColdStartTransitionByReadCount(t *testing.T) {
 	}
 
 	require.False(t, cold.IsInWarmup(), "Warmup should expire after 10,000 reads")
+}
+
+func TestColdStartEmptyKeyAndAddAfterExpiry(t *testing.T) {
+	now := time.Now()
+	clock := &mockClock{now: now}
+	cold := NewColdStartWrapper(NewLRU(), clock)
+	cold.StartColdStart([]string{"", "k1"})
+
+	// Empty string must be treated as a real tracked key, not a deleted sentinel.
+	require.Equal(t, []string{"", "k1"}, cold.SelectVictims(2))
+	cold.Remove("")
+	require.Equal(t, []string{"k1"}, cold.SelectVictims(2))
+
+	// Advance past deadline; Add must expire warmup rather than appending to applyOrder.
+	clock.Advance(ColdStartDuration + time.Second)
+	cold.Add("k2", 10)
+	require.False(t, cold.inWarmup)
+	require.Nil(t, cold.applyOrder)
+	require.Nil(t, cold.keyIndex)
 }
 
 func TestConcurrentAccessWithRaceDetector(t *testing.T) {

@@ -15,6 +15,16 @@ import (
 	"github.com/mathusanm6/raftkv/pkg/client"
 )
 
+func splitNonEmpty(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 func main() {
 	var (
 		system       = flag.String("system", "a", "Target system: 'a' (raftkv) or 'b' (shardedkv)")
@@ -35,6 +45,7 @@ func main() {
 	// 1. Database setup
 	var db client.DB
 	var err error
+	keyCount := int64(client.KeyCount)
 	if *postgresURL != "" {
 		db, err = client.NewPostgresDB(*postgresURL, 100)
 		if err != nil {
@@ -44,16 +55,18 @@ func main() {
 		log.Println("No postgres-url provided, using mock in-memory DB")
 		mock := client.NewMockDB()
 		// Seed 1,000 sample keys
-		for i := int64(0); i < 1000; i++ {
+		const mockKeyCount = 1000
+		for i := int64(0); i < mockKeyCount; i++ {
 			mock.SetInitial(client.FormatKey(i), client.GenerateValue(1), 1)
 		}
+		keyCount = mockKeyCount
 		db = mock
 	}
 	defer db.Close()
 
 	// 2. Cache Client setup
-	grpcList := strings.Split(*grpcAddrs, ",")
-	httpList := strings.Split(*httpAddrs, ",")
+	grpcList := splitNonEmpty(*grpcAddrs)
+	httpList := splitNonEmpty(*httpAddrs)
 
 	var cacheClient client.CacheClient
 	switch strings.ToLower(*system) {
@@ -101,6 +114,7 @@ func main() {
 		TargetRate: *targetRate,
 		Duration:   *duration,
 		Seed:       *seed,
+		KeyCount:   keyCount,
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -114,15 +128,16 @@ func main() {
 		cancel()
 	}()
 
-	fmt.Printf("%-6s | %-8s | %-6s | %-6s | %-8s | %-8s | %-8s | %-8s | %-8s | %-8s\n",
-		"Sec", "Sent", "Hits", "Misses", "HR(t)", "HR10", "PG Qs", "Stale", "StaleWin", "StaleAck")
-	fmt.Println(strings.Repeat("-", 97))
+	fmt.Printf("%-6s | %-8s | %-6s | %-6s | %-8s | %-8s | %-8s | %-8s | %-8s | %-8s | %-8s | %-8s | %-8s\n",
+		"Sec", "Sent", "Hits", "Misses", "HR(t)", "HR10", "PG Qs", "Stale", "StaleWin", "StaleAck", "Timeouts", "Errors", "PG Ups")
+	fmt.Println(strings.Repeat("-", 128))
 
 	err = loadGen.Run(ctx, func(s client.PerSecondStats) {
-		fmt.Printf("%-6d | %-8d | %-6d | %-6d | %-8.3f | %-8.3f | %-8d | %-8d | %-8d | %-8d\n",
+		fmt.Printf("%-6d | %-8d | %-6d | %-6d | %-8.3f | %-8.3f | %-8d | %-8d | %-8d | %-8d | %-8d | %-8d | %-8d\n",
 			s.ElapsedSeconds, s.RequestsSent, s.Hits, s.Misses, s.HitRatio, s.HR10,
 			s.PostgresQueries, s.StaleReadsInWindow+s.StaleReadsAfterAck,
-			s.StaleReadsInWindow, s.StaleReadsAfterAck)
+			s.StaleReadsInWindow, s.StaleReadsAfterAck,
+			s.Timeouts, s.Errors, s.PostgresUpdates)
 
 		if csvWriter != nil {
 			_ = csvWriter.Write([]string{

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jathurchan/raft/types"
 	"github.com/mathusanm6/raftkv/pkg/cache"
@@ -127,4 +128,41 @@ func TestAccessBatchReplayIsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before, lfu.SelectVictims(3))
 	require.Equal(t, uint64(4), store.LastApplied())
+}
+
+func TestAccessReplicatorStopCancelsFlush(t *testing.T) {
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	node := &mockRaftNode{
+		isLeader: true,
+		proposeFn: func(ctx context.Context, _ []byte) (types.Index, types.Term, bool, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			canceled <- struct{}{}
+			return 0, 0, true, ctx.Err()
+		},
+	}
+
+	r := NewAccessReplicator(node)
+	r.RecordAccess("hot")
+
+	done := make(chan struct{})
+	go func() {
+		r.Flush()
+		close(done)
+	}()
+
+	<-started
+	r.Stop()
+
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected Stop to cancel in-flight Flush proposal context")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected Flush to return promptly after Stop")
+	}
 }

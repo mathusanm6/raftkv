@@ -93,8 +93,9 @@ func main() {
 		httpPort     = flag.Int("http-port", 8080, "Port for HTTP management and metrics")
 		dataDir      = flag.String("data-dir", "/data", "Path to persistent volume data directory")
 		policyName   = flag.String("eviction-policy", "w-tinylfu", "Eviction policy: lru, lfu, or w-tinylfu")
-		logLevel     = flag.String("log-level", "info", "Log level: debug, info, warn, error")
-		syncOnAppend = flag.Bool("sync-on-append", true, "Force fsync on every log append")
+		logLevel          = flag.String("log-level", "info", "Log level: debug, info, warn, error")
+		syncOnAppend      = flag.Bool("sync-on-append", true, "Force fsync on every log append")
+		snapshotThreshold = flag.Int("snapshot-threshold", 1000000, "Log entries between snapshots")
 	)
 	flag.Parse()
 
@@ -180,7 +181,7 @@ func main() {
 				HeartbeatTickCount:          5,
 				ElectionRandomizationFactor: 2.0,
 				MaxLogEntriesPerRequest:     100,
-				SnapshotThreshold:           100000,
+				SnapshotThreshold:           *snapshotThreshold,
 				LogCompactionMinEntries:     200,
 			},
 			FeatureFlags: raft.FeatureFlags{
@@ -294,18 +295,37 @@ func main() {
 	<-stopCh
 
 	lg.Infow("Shutting down raftkv gracefully...")
-	grpcServer.GracefulStop()
-
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 
 	_ = httpServer.Shutdown(shutdownCtx)
-	_ = engine.Stop(shutdownCtx)
 	for _, g := range gm.Groups() {
 		if g.AccessReplicator != nil {
 			g.AccessReplicator.Stop()
 		}
-		g.Coalescer.Stop()
+		if g.Coalescer != nil {
+			g.Coalescer.Stop()
+		}
+		if g.Applier != nil {
+			g.Applier.AbortWaiters(raftnode.ErrUnavailable)
+		}
+	}
+
+	grpcDone := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(grpcDone)
+	}()
+	select {
+	case <-grpcDone:
+	case <-time.After(5 * time.Second):
+		lg.Warnw("gRPC GracefulStop timed out, forcing Stop")
+		grpcServer.Stop()
+		<-grpcDone
+	}
+
+	_ = engine.Stop(shutdownCtx)
+	for _, g := range gm.Groups() {
 		_ = g.Node.Stop(shutdownCtx)
 	}
 	isShutdown.Store(true)

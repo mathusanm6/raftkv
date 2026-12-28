@@ -99,19 +99,22 @@ func (pm *ProposalManager) ProposeSet(
 
 	entryBytes := cache.EntryAccountedBytes(key, value)
 
-	// Hard limit check (100%): Check strictly BEFORE proposing
+	// Reserve bytes before checking limits so concurrent callers cannot oversubscribe.
+	reserved := pm.inFlightSetBytes.Add(entryBytes)
 	currentUsed := pm.store.MemoryTracker().TotalAccountedBytes()
-	inFlight := pm.inFlightSetBytes.Load()
-	if currentUsed+inFlight+entryBytes > pm.maxMemoryBytes {
-		return ErrResourceExhausted
-	}
+	projected := currentUsed + reserved
 
-	// Soft limit check (90%): Trigger asynchronous eviction batch if needed
-	if currentUsed+inFlight+entryBytes >= pm.softLimitBytes {
+	// Soft limit check (90%): Trigger asynchronous eviction batch if needed.
+	// Run before the hard-limit return so reaching 100% never deadlocks eviction.
+	if projected >= pm.softLimitBytes {
 		pm.maybeTriggerEviction()
 	}
 
-	pm.inFlightSetBytes.Add(entryBytes)
+	// Hard limit check (100%): Reject strictly BEFORE proposing.
+	if projected > pm.maxMemoryBytes {
+		pm.inFlightSetBytes.Add(-entryBytes)
+		return ErrResourceExhausted
+	}
 	defer pm.inFlightSetBytes.Add(-entryBytes)
 
 	cmdID := generateCommandID()
@@ -225,6 +228,8 @@ func (pm *ProposalManager) runEvictionBatch() {
 					Version: ver,
 				})
 				pm.inFlightVictims[k] = true
+			} else {
+				pm.eviction.Remove(k)
 			}
 		}
 	}
