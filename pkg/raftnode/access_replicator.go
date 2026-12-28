@@ -27,16 +27,21 @@ type AccessReplicator struct {
 
 	flushCh   chan struct{}
 	stopCh    chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 	closeOnce sync.Once
 }
 
 // NewAccessReplicator creates an AccessReplicator. Call Run to start flushing.
 func NewAccessReplicator(node raft.Raft) *AccessReplicator {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &AccessReplicator{
 		node:    node,
 		counts:  make(map[string]uint32),
 		flushCh: make(chan struct{}, 1),
 		stopCh:  make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 }
 
@@ -104,7 +109,7 @@ func (r *AccessReplicator) Flush() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultProposalTimeout)
+	ctx, cancel := context.WithTimeout(r.ctx, defaultProposalTimeout)
 	defer cancel()
 	_, _, _, _ = r.node.Propose(ctx, data)
 }
@@ -118,5 +123,8 @@ func (r *AccessReplicator) Discard() {
 
 // Stop ends the flush loop.
 func (r *AccessReplicator) Stop() {
-	r.closeOnce.Do(func() { close(r.stopCh) })
+	r.closeOnce.Do(func() {
+		r.cancel()
+		close(r.stopCh)
+	})
 }
