@@ -359,3 +359,115 @@ func TestIsTransportError(t *testing.T) {
 	require.False(t, isTransportError(status.Error(codes.FailedPrecondition, "not leader")))
 	require.True(t, isTransportError(errors.New("raw error")))
 }
+
+type hookCacheClient struct {
+	getFn func(ctx context.Context, key string) (string, int64, bool, error)
+	setFn func(ctx context.Context, key, value string, version int64) error
+	delFn func(ctx context.Context, key string, version int64) error
+}
+
+func (h *hookCacheClient) Get(ctx context.Context, key string) (string, int64, bool, error) {
+	if h.getFn != nil {
+		return h.getFn(ctx, key)
+	}
+	return "", 0, false, nil
+}
+func (h *hookCacheClient) Set(ctx context.Context, key, value string, version int64) error {
+	if h.setFn != nil {
+		return h.setFn(ctx, key, value, version)
+	}
+	return nil
+}
+func (h *hookCacheClient) Delete(ctx context.Context, key string, version int64) error {
+	if h.delFn != nil {
+		return h.delFn(ctx, key, version)
+	}
+	return nil
+}
+func (h *hookCacheClient) Close() error { return nil }
+
+func TestCacheAsideCountsGRPCDeadlineExceededAsTimeout(t *testing.T) {
+	db := NewMockDB()
+	db.SetInitial("k1", "v1", 1)
+	cache := &hookCacheClient{
+		getFn: func(ctx context.Context, key string) (string, int64, bool, error) {
+			return "", 0, false, status.Error(codes.DeadlineExceeded, "timed out")
+		},
+	}
+
+	c := NewCacheAsideClient(cache, db, NewStaleTracker())
+	defer c.Close()
+
+	res := c.Read(context.Background(), "k1")
+	require.NoError(t, res.Err)
+	require.False(t, res.IsHit)
+
+	m := c.Metrics()
+	require.Equal(t, int64(1), m.CacheTimeouts)
+	require.Equal(t, int64(0), m.CacheErrors)
+}
+
+func TestStaleTrackerPreservesPriorAckAndBaseline(t *testing.T) {
+	st := NewStaleTracker()
+	st.RecordDBWrite("k1", 2)
+	st.MarkDeleteAcknowledged("k1", 2)
+	// Newer unacked write must NOT wipe v2 acknowledgement.
+	st.RecordDBWrite("k1", 3)
+
+	isStale, afterAck := st.CheckStale("k1", 1)
+	require.True(t, isStale)
+	require.True(t, afterAck, "v1 < acked v2 must remain stale after ack even when v3 is unacked")
+
+	isStale, afterAck = st.CheckStale("k1", 2)
+	require.True(t, isStale)
+	require.False(t, afterAck, "v2 == acked v2 while v3 is unacked is stale in window")
+
+	// Concurrent Read started before Write's delete ack must NOT be marked afterAck.
+	tracker := NewStaleTracker()
+	db := NewMockDB()
+	db.SetInitial("k1", "v1", 1)
+	cache := &hookCacheClient{
+		getFn: func(ctx context.Context, key string) (string, int64, bool, error) {
+			// Simulate write+delete ack completing during Get.
+			tracker.RecordDBWrite(key, 2)
+			tracker.MarkDeleteAcknowledged(key, 2)
+			return "v1", 1, true, nil
+		},
+	}
+	c := NewCacheAsideClient(cache, db, tracker)
+	defer c.Close()
+
+	res := c.Read(context.Background(), "k1")
+	require.True(t, res.IsHit)
+	require.True(t, res.IsStale)
+	require.False(t, res.IsStaleAfterAck)
+}
+
+func TestCacheAsideBoundedBackfillAndShutdown(t *testing.T) {
+	db := NewMockDB()
+	db.SetInitial("k1", "v1", 1)
+	canceled := make(chan struct{}, backfillWorkers)
+	cache := &hookCacheClient{
+		setFn: func(ctx context.Context, key, value string, version int64) error {
+			<-ctx.Done()
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+			return ctx.Err()
+		},
+	}
+
+	c := NewCacheAsideClient(cache, db, NewStaleTracker())
+	// Saturate beyond backfillWorkers + backfillQueueSize without spawning unbounded goroutines or blocking.
+	for i := 0; i < backfillWorkers+backfillQueueSize+50; i++ {
+		_ = c.Read(context.Background(), "k1")
+	}
+
+	require.NoError(t, c.Close())
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected Close to cancel in-flight backfill Set context")
+	}
+}

@@ -6,12 +6,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
 	CacheReadTimeout      = 50 * time.Millisecond
 	DeleteRetryInterval   = 200 * time.Millisecond
 	DeleteRetryMaxTimeout = 60 * time.Second
+	deleteRetryWorkers    = 16
+	backfillWorkers       = 16
+	backfillQueueSize     = 256
 )
 
 // ReadResult holds the outcome of a cache-aside read operation.
@@ -44,6 +50,12 @@ type retryItem struct {
 	start   time.Time
 }
 
+type backfillItem struct {
+	key     string
+	value   string
+	version int64
+}
+
 // CacheAsideClient coordinates client reads and writes across Cache and PostgreSQL.
 type CacheAsideClient struct {
 	cache        CacheClient
@@ -61,10 +73,15 @@ type CacheAsideClient struct {
 	staleReadsAfterAck     atomic.Int64
 	invalidationsAbandoned atomic.Int64
 
+	// Bounded async cache backfill pool
+	backfillCh chan backfillItem
+
 	// Retry loop for failed deletes
 	mu          sync.Mutex
 	pendingDels map[string]retryItem
 	stopCh      chan struct{}
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
 	closeOnce   sync.Once
 }
 
@@ -73,16 +90,36 @@ func NewCacheAsideClient(cache CacheClient, db DB, tracker *StaleTracker) *Cache
 	if tracker == nil {
 		tracker = NewStaleTracker()
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	c := &CacheAsideClient{
 		cache:        cache,
 		db:           db,
 		staleTracker: tracker,
+		backfillCh:   make(chan backfillItem, backfillQueueSize),
 		pendingDels:  make(map[string]retryItem),
 		stopCh:       make(chan struct{}),
+		stopCtx:      stopCtx,
+		stopCancel:   stopCancel,
 	}
 
+	for i := 0; i < backfillWorkers; i++ {
+		go c.backfillWorker()
+	}
 	go c.deleteRetryLoop()
 	return c
+}
+
+func (c *CacheAsideClient) backfillWorker() {
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case item := <-c.backfillCh:
+			setCtx, setCancel := context.WithTimeout(c.stopCtx, 2*time.Second)
+			_ = c.cache.Set(setCtx, item.key, item.value, item.version)
+			setCancel()
+		}
+	}
 }
 
 // Read implements the cache-aside read sequence specified in design doc §4.1:
@@ -90,13 +127,15 @@ func NewCacheAsideClient(cache CacheClient, db DB, tracker *StaleTracker) *Cache
 // 2. On hit: return value, check staleness.
 // 3. On miss/error/timeout: count miss, query PostgreSQL, async fill cache.
 func (c *CacheAsideClient) Read(ctx context.Context, key string) ReadResult {
+	ackedBeforeRead := c.staleTracker.AckedVersion(key)
+
 	cacheCtx, cancel := context.WithTimeout(ctx, CacheReadTimeout)
 	val, ver, found, err := c.cache.Get(cacheCtx, key)
 	cancel()
 
 	if err == nil && found {
 		c.hits.Add(1)
-		isStale, afterAck := c.staleTracker.CheckStale(key, ver)
+		isStale, afterAck := c.staleTracker.CheckStaleWithBaseline(key, ver, ackedBeforeRead)
 		if isStale {
 			if afterAck {
 				c.staleReadsAfterAck.Add(1)
@@ -117,7 +156,7 @@ func (c *CacheAsideClient) Read(ctx context.Context, key string) ReadResult {
 	// Miss, error, or timeout
 	c.misses.Add(1)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded {
 			c.cacheTimeouts.Add(1)
 		} else {
 			c.cacheErrors.Add(1)
@@ -134,12 +173,11 @@ func (c *CacheAsideClient) Read(ctx context.Context, key string) ReadResult {
 		}
 	}
 
-	// Async populate cache (errors ignored per design doc §4.1)
-	go func(k, v string, version int64) {
-		setCtx, setCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer setCancel()
-		_ = c.cache.Set(setCtx, k, v, version)
-	}(key, dbVal, dbVer)
+	// Async populate cache via bounded pool (drop-on-full; errors ignored per design doc §4.1)
+	select {
+	case c.backfillCh <- backfillItem{key: key, value: dbVal, version: dbVer}:
+	default:
+	}
 
 	return ReadResult{
 		Value:              dbVal,
@@ -215,6 +253,9 @@ func (c *CacheAsideClient) processPendingDeletes() {
 	c.mu.Unlock()
 
 	now := time.Now()
+	sem := make(chan struct{}, deleteRetryWorkers)
+	var wg sync.WaitGroup
+
 	for _, it := range items {
 		if now.Sub(it.start) > DeleteRetryMaxTimeout {
 			// Abandon retry
@@ -227,19 +268,33 @@ func (c *CacheAsideClient) processPendingDeletes() {
 			continue
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		err := c.cache.Delete(ctx, it.key, it.version)
-		cancel()
-
-		if err == nil {
-			c.mu.Lock()
-			if curr, ok := c.pendingDels[it.key]; ok && curr.version == it.version {
-				delete(c.pendingDels, it.key)
-				c.staleTracker.MarkDeleteAcknowledged(it.key, it.version)
-			}
-			c.mu.Unlock()
+		select {
+		case <-c.stopCh:
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
 		}
+
+		wg.Add(1)
+		go func(item retryItem) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			ctx, cancel := context.WithTimeout(c.stopCtx, 150*time.Millisecond)
+			err := c.cache.Delete(ctx, item.key, item.version)
+			cancel()
+
+			if err == nil {
+				c.mu.Lock()
+				if curr, ok := c.pendingDels[item.key]; ok && curr.version == item.version {
+					delete(c.pendingDels, item.key)
+					c.staleTracker.MarkDeleteAcknowledged(item.key, item.version)
+				}
+				c.mu.Unlock()
+			}
+		}(it)
 	}
+	wg.Wait()
 }
 
 // Metrics returns the aggregated operational metrics.
@@ -257,10 +312,11 @@ func (c *CacheAsideClient) Metrics() ClientMetrics {
 	}
 }
 
-// Close gracefully closes the client and shuts down retry workers.
+// Close gracefully closes the client and shuts down retry and backfill workers.
 func (c *CacheAsideClient) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		c.stopCancel()
 		close(c.stopCh)
 		err = c.cache.Close()
 	})
