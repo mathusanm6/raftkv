@@ -94,7 +94,7 @@ func TestAccessBatchKeepsFollowerPoliciesInStep(t *testing.T) {
 		require.NotContains(t, victims, k)
 	}
 
-	// v1 behaviour: a promoted leader rebuilds oldest-first and evicts hot keys.
+	// Contrast with cold-start oldest-first rebuild, which evicts hot keys.
 	cold := eviction.NewColdStartWrapper(eviction.NewWTinyLFU(100), nil)
 	keys := make([]string, numKeys)
 	for i := range keys {

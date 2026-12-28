@@ -25,8 +25,7 @@ type ReadResponse struct {
 	Err     error
 }
 
-// AccessRecorder receives cache hits served by the leader. It is either the
-// eviction policy itself (v1) or an AccessReplicator (v2, design doc §7.6).
+// AccessRecorder receives cache hits served by the leader (via AccessReplicator).
 type AccessRecorder interface {
 	RecordAccess(key string)
 }

@@ -21,7 +21,7 @@ In this topology, every node participates in all 3 Raft groups (one per shard), 
 
 ### Current State
 `raftkv` (System A) currently runs a **single Raft group** across 3 Kubernetes pods (`raftkv-0`, `raftkv-1`, `raftkv-2`) backed by `github.com/jathurchan/raft` and a 1,000,000-row PostgreSQL 16 database:
-- **Memory & Eviction:** Each node enforces a deterministic 64 MiB accounted cache limit (~102,700 items at 648 B/entry, plus a 4,096-slot circular tombstone ring). In **v2** (`-replicate-access=true`), the leader batches cache hits into 1 s `ACCESS` Raft log entries so all replicas maintain identical W-TinyLFU sketches and SLRU segments.
+- **Memory & Eviction:** Each node enforces a deterministic 64 MiB accounted cache limit (~102,700 items at 648 B/entry, plus a 4,096-slot circular tombstone ring). The leader batches cache hits into 1 s `ACCESS` Raft log entries so all replicas maintain identical W-TinyLFU sketches and SLRU segments.
 - **Read/Write Path:** Clients (`pkg/client/cache_client.go`) send all `Get`, `Set`, and `Delete` gRPC requests to the single cluster leader. Followers return `FailedPrecondition` with a `LeaderHint` metadata detail.
 - **Comparison Baseline:** `shardedkv` (System B) partitions keys across 3 unreplicated shards using a 256-vnode consistent hash ring (`pkg/hashring/ring.go`).
 
@@ -34,7 +34,7 @@ Running 3 independent, unshared `raft.Raft` instances per node out-of-the-box wi
 
 ### Related Projects & References
 - `docs/design_doc.md` — Original single-group RaftKV design, 648 B memory accounting, and tombstone ring semantics.
-- `docs/improvement_doc.md` — v2 replicated `ACCESS` batching design and failover analysis.
+- `docs/improvement_doc.md` — replicated `ACCESS` batching design and failover analysis.
 - `pkg/hashring/ring.go` — Existing 256-vnode SHA-256 consistent hash ring used by `shardedkv`.
 - `github.com/jathurchan/raft` — Upstream Raft consensus library.
 

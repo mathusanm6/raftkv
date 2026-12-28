@@ -3,7 +3,7 @@ module github.com/mathusanm6/raftkv
 go 1.26.0
 
 require (
-	github.com/jathurchan/raft v1.0.1-0.20261113074404-95448648f4cc
+	github.com/jathurchan/raft v1.0.1-0.20261227164608-0168b76fcdcd
 	github.com/lib/pq v1.12.3
 	github.com/stretchr/testify v1.12.1
 	google.golang.org/grpc v1.85.0

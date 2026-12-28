@@ -19,7 +19,7 @@ const (
 
 // AccessReplicator buffers leader-observed cache hits and replicates them as
 // ACCESS batches, so every replica's eviction policy keeps the same popularity
-// data across leader changes (design doc §7.6, v2).
+// data across leader changes (design doc §7.6).
 type AccessReplicator struct {
 	mu     sync.Mutex
 	node   raft.Raft

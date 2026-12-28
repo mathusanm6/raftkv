@@ -41,7 +41,7 @@ To answer this, both systems run on Kubernetes in front of a 1,000,000-row Postg
 
 ### Core Design Principles
 1. **Deterministic Memory Accounting:** Exact 648 bytes per entry (`len(k) + len(v) + 72`). 557,056 bytes reserved upfront on each node for a 4,096-slot circular tombstone ring.
-2. **Pluggable Evictions & Replicated Popularity (v2):** Pluggable eviction interface supporting `LRU`, `LFU`, and `W-TinyLFU` (Window LRU + Count-Min Sketch frequency filter + SLRU). Eviction triggers at a 90% soft limit via replicated `EvictBatch` log entries; hard limit (100%) rejections occur strictly on the leader prior to consensus. In **v2** (`-replicate-access=true`), the leader batches cache hits into a 1 s `ACCESS` log entry so all replicas maintain identical W-TinyLFU frequency sketches and SLRU segments across leader promotions (`docs/improvement_doc.md`).
+2. **Pluggable Evictions & Replicated Popularity:** Pluggable eviction interface supporting `LRU`, `LFU`, and `W-TinyLFU` (Window LRU + Count-Min Sketch frequency filter + SLRU). Eviction triggers at a 90% soft limit via replicated `EvictBatch` log entries; hard limit (100%) rejections occur strictly on the leader prior to consensus. The leader batches cache hits into a 1 s `ACCESS` log entry so all replicas maintain identical W-TinyLFU frequency sketches and SLRU segments across leader promotions (`docs/improvement_doc.md`).
 3. **Safe Tombstone Ring Wrap-around:** When the 4,096-slot tombstone ring overwrites `(oldKey, oldVersion)`, the map entry is only deleted if `map[oldKey] == oldVersion`, preventing double-delete bugs from erasing newer tombstones.
 4. **Linearizable Reads (`ReadIndex`):** Reads route through the Raft leader via `ReadIndex`, coalescing concurrent requests across heartbeats to avoid stale reads without disk I/O.
 5. **Open-Loop Cache-Aside Client:** Issues 50 ms timed reads, handles asynchronous backfills, retries failed invalidations every 200 ms for up to 5 seconds, and tracks stale reads under two categories: *in-window* (during retried invalidation) vs. *after-ack* (after invalidation succeeded).
@@ -58,45 +58,42 @@ Each trial uses a **20-minute (1200 s) warm-up** so W-TinyLFU frequency sketches
 * **`t = 0` (`1320s`):** Forced pod kill (`kubectl delete pod <target> --force --grace-period=0`) — active leader for RaftKV, `shardedkv-0` for ShardedKV.
 * **`t = 0..300s` (300 s):** Post-crash observation window measuring cumulative extra PostgreSQL queries above baseline ($Q_{extra\_300} = \sum_{t=0}^{300} (Q(t) - Q_{base})$).
 
-### 4-Way Comparison: RaftKV v1 vs. RaftKV v2 vs. ShardedKV vs. MultiRaftKV (System C)
+### 3-Way Comparison: RaftKV vs. ShardedKV vs. MultiRaftKV (System C)
 
-| Metric | RaftKV v1 (policy reset) | RaftKV v2 (replicated counters) | ShardedKV (1 shard killed) | MultiRaftKV (3 groups × 3 nodes) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Cluster Topology** | 3 nodes (1 Raft group) | 3 nodes (1 Raft group) | 3 nodes (3 independent shards) | 3 nodes (3 Raft groups, RF=3) |
-| **Eviction State on Promotion** | Reset (`ColdStartWrapper`) | Replicated (`ACCESS` 1 s batch) | N/A (restarted shard is empty) | Replicated (`ACCESS` 1 s batch) |
-| **Killed Target** | `raftkv-2` (leader) | `raftkv-1` (leader) | `shardedkv-0` (1/3 keys) | `multiraftkv-1` (leader) |
-| **Baseline PostgreSQL QPS ($Q_{base}$)** | 286/s | 282/s | **241/s** | 317/s |
-| **Baseline Hit Ratio ($HR_{base}$)** | 0.328 | 0.353 | 0.318 | 0.255 |
-| **Peak PostgreSQL QPS** | 413/s | 454/s | **291/s** | 409/s |
-| **Lowest `HR10` (`10s` moving avg)** | 0.022 | 0.139 | **0.254** | 0.133 |
-| **Extra Queries, Election (`t = 0–12s`)** | 784 | 775 | **205** | 476 (−39% vs v2) |
-| **Mean Excess QPS (`t = 30–300s`)** | +18.7/s | +10.5/s (−44%) | +8.6/s | **+0.8/s** |
-| **$Q_{extra\_300}$ (`t = 0–300s` total)** | 5,973 | 3,514 (−41%) | 2,871 | **786** (−78% vs v2) |
-| **Stale Reads (`in-window / after-ack`)** | 2 (total) | **0 / 0** | **0 / 0** | **0 / 0** |
+| Metric | RaftKV (replicated counters) | ShardedKV (1 shard killed) | MultiRaftKV (3 groups × 3 nodes) |
+| :--- | :---: | :---: | :---: |
+| **Cluster Topology** | 3 nodes (1 Raft group) | 3 nodes (3 independent shards) | 3 nodes (3 Raft groups, RF=3) |
+| **Eviction State on Promotion** | Replicated (`ACCESS` 1 s batch) | N/A (restarted shard is empty) | Replicated (`ACCESS` 1 s batch) |
+| **Killed Target** | `raftkv-1` (leader) | `shardedkv-0` (1/3 keys) | `multiraftkv-1` (leader) |
+| **Baseline PostgreSQL QPS ($Q_{base}$)** | 282/s | **241/s** | 317/s |
+| **Baseline Hit Ratio ($HR_{base}$)** | 0.353 | 0.318 | 0.255 |
+| **Peak PostgreSQL QPS** | 454/s | **291/s** | 409/s |
+| **Lowest `HR10` (`10s` moving avg)** | 0.139 | **0.254** | 0.133 |
+| **Extra Queries, Election (`t = 0–12s`)** | 775 | **205** | 476 (−39% vs RaftKV) |
+| **Mean Excess QPS (`t = 30–300s`)** | +10.5/s | +8.6/s | **+0.8/s** |
+| **$Q_{extra\_300}$ (`t = 0–300s` total)** | 3,514 | 2,871 | **786** (−78% vs RaftKV) |
+| **Stale Reads (`in-window / after-ack`)** | **0 / 0** | **0 / 0** | **0 / 0** |
 
 ### Findings
 
-1. **In v1, resetting W-TinyLFU cost more than the election itself (87% of $Q_{extra\_300}$):**
-   * The leader election (`t = 0–12s`) blocked `ReadIndex` and added **784** extra PostgreSQL queries.
-   * After `t = 12s`, the new leader held every cached key in memory, yet PostgreSQL remained **+18.7 QPS** above baseline for the entire 300 s window (**~5,189** extra queries). Because W-TinyLFU counters were node-local in v1, the new leader reset its policy on promotion (`docs/design_doc.md` §7.6) and evicted hot keys while rebuilding its frequency sketch.
-   * Note: $t_{recovery}$ (`0.95 × HR_base`) is not a reliable metric at low hit ratios (~0.32) because the threshold sits inside normal $\pm 0.016$ variance; `HR10` crosses it within 20 s while PostgreSQL load remains elevated. $Q_{extra\_300}$ measures true database cost.
-2. **Replicating hit counts in v2 cut RaftKV's failover cost by 41%:**
+1. **Replicated hit counts preserve W-TinyLFU state across leader promotions:**
    * Batching leader cache hits into 1 s `ACCESS` Raft log entries (~6% extra log bytes) keeps every follower's frequency sketch and SLRU segments identical to the leader's.
-   * On promotion, the new leader keeps its W-TinyLFU state: post-election excess dropped from **+18.7/s to +10.5/s (−44%)**, and $Q_{extra\_300}$ fell from **5,973 to 3,514**.
-   * Election cost (`t = 0–12s`) remained unchanged (**775** vs. **784** extra queries), as it is governed by Raft election timers (`5–9s` outage), not eviction policy.
-3. **MultiRaftKV (System C) delivers the lowest failover cost (`Q_extra_300 = 786`, −78% vs. v2, −73% vs. ShardedKV):**
-   * **Election isolation (`t = 0–12s`):** Extra PostgreSQL queries during election dropped from **775** (v2) to **476** (−39%), as unaffected Raft groups keep serving without stalling.
+   * On promotion, the new leader keeps its W-TinyLFU state: post-election excess was **+10.5/s**, and $Q_{extra\_300}$ was **3,514**.
+   * Election cost (`t = 0–12s`) is governed by Raft election timers (**775** extra queries), not eviction policy.
+2. **MultiRaftKV (System C) delivers the lowest failover cost (`Q_extra_300 = 786`, −78% vs. RaftKV, −73% vs. ShardedKV):**
+   * **Election isolation (`t = 0–12s`):** Extra PostgreSQL queries during election dropped from **775** (RaftKV) to **476** (−39%), as unaffected Raft groups keep serving without stalling.
    * **Near-zero post-election tail (`+0.8/s` over `t = 30–300s`):** Surviving followers retain both cached keys and replicated W-TinyLFU state, bringing post-election PostgreSQL load back to baseline immediately (`Q_extra_300 = 786` vs. `2,871` in ShardedKV).
-   * **Steady-state capacity trade-off (3 nodes, RF=3):** Because all 3 groups replicate across the same 3 nodes (and each group reserves its own 4,096-slot tombstone ring), baseline hit ratio is `0.255` (`317/s` PG QPS) vs. `0.353` (`282/s`) in single-group v2 and `0.318` (`241/s`) in ShardedKV. Scaling beyond 3 nodes ($N > \text{RF}$) is needed to unlock capacity scaling alongside warm failover.
-4. **Stale reads:**
-   * v1 recorded 2 stale reads at `t = +11s` (the first second the new leader served reads, while failed `DELETE` invalidations from the election window were still queued for client retry). v2, ShardedKV, and MultiRaftKV all recorded `0 / 0`.
+   * **Steady-state capacity trade-off (3 nodes, RF=3):** Because all 3 groups replicate across the same 3 nodes (and each group reserves its own 4,096-slot tombstone ring), baseline hit ratio is `0.255` (`317/s` PG QPS) vs. `0.353` (`282/s`) in single-group RaftKV and `0.318` (`241/s`) in ShardedKV. Scaling beyond 3 nodes ($N > \text{RF}$) is needed to unlock capacity scaling alongside warm failover.
+3. **Stale reads:**
+   * RaftKV, ShardedKV, and MultiRaftKV all recorded `0 / 0`.
+4. **Historical note:** For the earlier policy-reset vs. replicated-access comparison that motivated making replicated access counts the standard, see [`docs/improvement_doc.md`](docs/improvement_doc.md).
 
 ---
 
 ## Next Steps
 
 ### 1. Experimental Controls & GKE Campaign
-* **Same-day A/B & No-Failure Controls:** Run `-replicate-access=false` vs. `true` back-to-back on the fixed harness clock, plus no-failure control trials to separate workload drift from post-crash excess (`docs/improvement_doc.md` §7).
+* **No-Failure Controls:** Run no-failure control trials to separate workload drift from post-crash excess (`docs/improvement_doc.md` §7).
 * **GKE Production Campaign:** Execute repeated trials ($n = 20$) across dedicated GKE node pools (`pool-cache`: 3 × `e2-standard-4`, `pool-db`: 1 × `e2-standard-4`, `pool-loadgen`: 1 × `e2-standard-8`) per `docs/benchmark_plan.md`.
 
 ### 2. Multi-Raft Architecture (Implemented as System C)
@@ -110,7 +107,7 @@ Multi-Raft (sharding the keyspace across 3 per-shard Raft groups using `pkg/hash
 ```
 .
 ├── bench/                  # Automated failure benchmark runner (run_trial.py)
-├── benchmark_analysis.ipynb# Failover comparison notebook (RaftKV v1, v2, ShardedKV)
+├── benchmark_analysis.ipynb# Failover comparison notebook (RaftKV, ShardedKV, MultiRaftKV)
 ├── cmd/
 │   ├── loadgen/            # Open-loop Zipfian benchmark load generator
 │   ├── raftkv/             # RaftKV cache service daemon
@@ -149,7 +146,7 @@ go test -v -race ./test/...
 
 ### 2. Run Single Benchmark Trial in Kind
 ```bash
-# Run System A (RaftKV v2, replicated access counts enabled by default)
+# Run System A (RaftKV)
 python3 bench/run_trial.py --system a --policy wtinylfu --rate 500 --warmup-sec 1200 --baseline-sec 120 --observe-sec 300
 
 # Run System B (ShardedKV)

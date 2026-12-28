@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -96,7 +95,6 @@ func main() {
 		policyName   = flag.String("eviction-policy", "w-tinylfu", "Eviction policy: lru, lfu, or w-tinylfu")
 		logLevel     = flag.String("log-level", "info", "Log level: debug, info, warn, error")
 		syncOnAppend = flag.Bool("sync-on-append", true, "Force fsync on every log append")
-		replicate    = flag.Bool("replicate-access", true, "Replicate cache hits as ACCESS batches so a new leader keeps popularity data (design doc §7.6)")
 	)
 	flag.Parse()
 
@@ -107,7 +105,7 @@ func main() {
 	groupIDs := parseGroups(*groupsFlag)
 
 	lg := logger.NewStdLogger(*logLevel)
-	lg.Infow("Starting raftkv node", "nodeID", id, "groups", groupIDs, "policy", *policyName, "replicateAccess", *replicate)
+	lg.Infow("Starting raftkv node", "nodeID", id, "groups", groupIDs, "policy", *policyName)
 
 	raftPeers, peerInfos := parsePeers(*peersFlag)
 	if len(raftPeers) == 0 {
@@ -172,8 +170,7 @@ func main() {
 			basePolicy = eviction.NewWTinyLFU(perGroupItems)
 		}
 
-		coldStartPolicy := eviction.NewColdStartWrapper(basePolicy, nil)
-		applier := raftnode.NewApplier(store, coldStartPolicy)
+		applier := raftnode.NewApplier(store, basePolicy)
 
 		cfg := raft.Config{
 			ID:    id,
@@ -223,48 +220,30 @@ func main() {
 			}
 		}(node)
 
-		var accessRecorder raftnode.AccessRecorder = coldStartPolicy
-		var accessReplicator *raftnode.AccessReplicator
-		if *replicate {
-			accessReplicator = raftnode.NewAccessReplicator(node)
-			accessRecorder = accessReplicator
-			go accessReplicator.Run()
-		}
+		accessReplicator := raftnode.NewAccessReplicator(node)
+		go accessReplicator.Run()
 
-		readCoalescer := raftnode.NewReadIndexCoalescer(node, store, accessRecorder)
-		proposer := raftnode.NewProposalManagerWithLimit(node, store, applier, coldStartPolicy, perGroupMaxMemory)
+		readCoalescer := raftnode.NewReadIndexCoalescer(node, store, accessReplicator)
+		proposer := raftnode.NewProposalManagerWithLimit(node, store, applier, basePolicy, perGroupMaxMemory)
 
-		go func(gid string, n raft.Raft, s *cache.Store, cs *eviction.ColdStartWrapper, ar *raftnode.AccessReplicator, ap *raftnode.Applier, rc *raftnode.ReadIndexCoalescer) {
+		go func(gid string, n raft.Raft, ar *raftnode.AccessReplicator, ap *raftnode.Applier, rc *raftnode.ReadIndexCoalescer) {
 			for leaderID := range n.LeaderChangeChannel() {
-				if leaderID == id && ar != nil {
+				if leaderID == id {
 					lg.Infow("Became leader, keeping replicated popularity data", "nodeID", id, "groupID", gid)
-				} else if leaderID == id {
-					lg.Infow("Became leader, initializing cold-start warmup", "nodeID", id, "groupID", gid)
-					entries := s.Entries()
-					sort.Slice(entries, func(i, j int) bool {
-						return entries[i].ApplyIndex < entries[j].ApplyIndex
-					})
-					keys := make([]string, len(entries))
-					for i, e := range entries {
-						keys[i] = e.Key
-					}
-					cs.StartColdStart(keys)
 				} else {
-					if ar != nil {
-						ar.Discard()
-					}
+					ar.Discard()
 					ap.AbortWaiters(raftnode.ErrNotLeader)
 					rc.AbortAll(raftnode.ErrNotLeader)
 				}
 			}
-		}(groupID, node, store, coldStartPolicy, accessReplicator, applier, readCoalescer)
+		}(groupID, node, accessReplicator, applier, readCoalescer)
 
 		if err := gm.Register(&raftnode.GroupContext{
 			GroupID:          groupID,
 			Node:             node,
 			Store:            store,
 			Applier:          applier,
-			Eviction:         coldStartPolicy,
+			Eviction:         basePolicy,
 			Coalescer:        readCoalescer,
 			Proposer:         proposer,
 			AccessReplicator: accessReplicator,
