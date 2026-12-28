@@ -417,3 +417,54 @@ func TestReadIndexCoalescerDoubleStopAndPostStopRead(t *testing.T) {
 	default:
 	}
 }
+
+func TestApplierSnapshotPreservesWTinyLFUSketch(t *testing.T) {
+	store := cache.NewStore()
+	w := eviction.NewWTinyLFU(100)
+	applier := NewApplier(store, w)
+	ctx := context.Background()
+
+	applySet := func(idx uint64, key string) {
+		data, err := proto.Marshal(&raftkvv1.RaftCommand{
+			CommandId: fmt.Sprintf("s-%d", idx),
+			Payload: &raftkvv1.RaftCommand_Set{
+				Set: &raftkvv1.SetCommand{Key: key, Value: "v", Version: 1},
+			},
+		})
+		require.NoError(t, err)
+		_, err = applier.Apply(ctx, types.Index(idx), data)
+		require.NoError(t, err)
+	}
+
+	applySet(1, "cold1")
+	applySet(2, "cold2")
+	applySet(3, "hot")
+	for i := 0; i < 12; i++ {
+		w.RecordAccess("hot")
+	}
+
+	snapIdx, snapBytes, err := applier.Snapshot(ctx)
+	require.NoError(t, err)
+	require.Equal(t, types.Index(3), snapIdx)
+
+	newStore := cache.NewStore()
+	newW := eviction.NewWTinyLFU(100)
+	newApplier := NewApplier(newStore, newW)
+	require.NoError(t, newApplier.RestoreSnapshot(ctx, snapIdx, 1, snapBytes))
+
+	// With the sketch preserved, "hot" (in window) beats "cold1" (in probation).
+	require.Equal(t, []string{"cold1"}, newW.SelectVictims(1))
+
+	// Legacy raw SnapshotData (without RKV2 framing) must still restore cleanly.
+	rawSnap, err := store.Snapshot()
+	require.NoError(t, err)
+	rawBytes, err := proto.Marshal(rawSnap)
+	require.NoError(t, err)
+	legacyStore := cache.NewStore()
+	legacyW := eviction.NewWTinyLFU(100)
+	legacyApplier := NewApplier(legacyStore, legacyW)
+	require.NoError(t, legacyApplier.RestoreSnapshot(ctx, snapIdx, 1, rawBytes))
+	require.Equal(t, store.StateHash(), legacyStore.StateHash())
+	require.Equal(t, 3, legacyW.Len())
+	require.Equal(t, []string{"hot"}, legacyW.SelectVictims(1))
+}

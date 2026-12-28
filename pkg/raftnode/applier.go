@@ -2,6 +2,7 @@ package raftnode
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"sync"
@@ -12,6 +13,8 @@ import (
 	raftkvv1 "github.com/mathusanm6/raftkv/proto/raftkv/v1"
 	"google.golang.org/protobuf/proto"
 )
+
+const snapshotFrameMagic = "RKV2"
 
 // ProposalResult represents the completion notification for a leader proposal.
 type ProposalResult struct {
@@ -128,30 +131,68 @@ func (a *Applier) Apply(_ context.Context, index types.Index, command []byte) (a
 	return nil, nil
 }
 
-// Snapshot returns a point-in-time serialized snapshot of the state machine.
+// Snapshot returns a point-in-time serialized snapshot of the state machine,
+// framed as [4B "RKV2"][4B snapLen][snapBytes][4B policyLen][policyBytes] so
+// eviction policy frequency sketches survive snapshot compaction/restore.
 func (a *Applier) Snapshot(_ context.Context) (types.Index, []byte, error) {
 	snap, err := a.store.Snapshot()
 	if err != nil {
 		return 0, nil, err
 	}
 
-	data, err := proto.Marshal(snap)
+	snapBytes, err := proto.Marshal(snap)
 	if err != nil {
 		return 0, nil, fmt.Errorf("failed to marshal snapshot: %w", err)
 	}
 
-	return types.Index(snap.LastAppliedIndex), data, nil
+	var policyBytes []byte
+	if s, ok := a.eviction.(eviction.Snapshotter); ok {
+		policyBytes, err = s.MarshalState()
+		if err != nil {
+			return 0, nil, fmt.Errorf("failed to marshal eviction policy state: %w", err)
+		}
+	}
+
+	frame := make([]byte, 12+len(snapBytes)+len(policyBytes))
+	copy(frame[0:4], snapshotFrameMagic)
+	binary.BigEndian.PutUint32(frame[4:8], uint32(len(snapBytes)))
+	copy(frame[8:8+len(snapBytes)], snapBytes)
+	policyOff := 8 + len(snapBytes)
+	binary.BigEndian.PutUint32(frame[policyOff:policyOff+4], uint32(len(policyBytes)))
+	copy(frame[policyOff+4:], policyBytes)
+
+	return types.Index(snap.LastAppliedIndex), frame, nil
 }
 
-// RestoreSnapshot restores the state machine from a snapshot.
+// RestoreSnapshot restores the state machine from a snapshot. Supports both
+// framed "RKV2" snapshots (with eviction policy state) and legacy raw SnapshotData.
 func (a *Applier) RestoreSnapshot(
 	_ context.Context,
 	lastIncludedIndex types.Index,
 	_ types.Term,
 	snapshotData []byte,
 ) error {
+	snapBytes := snapshotData
+	var policyBytes []byte
+
+	if len(snapshotData) >= 12 && string(snapshotData[0:4]) == snapshotFrameMagic {
+		snapLen := int(binary.BigEndian.Uint32(snapshotData[4:8]))
+		if len(snapshotData) < 12+snapLen {
+			return fmt.Errorf("truncated snapshot frame: got %d bytes, need at least %d", len(snapshotData), 12+snapLen)
+		}
+		snapBytes = snapshotData[8 : 8+snapLen]
+		policyOff := 8 + snapLen
+		policyLen := int(binary.BigEndian.Uint32(snapshotData[policyOff : policyOff+4]))
+		if len(snapshotData) != policyOff+4+policyLen {
+			return fmt.Errorf("invalid snapshot frame length: got %d bytes, want %d", len(snapshotData), policyOff+4+policyLen)
+		}
+		if policyLen > 0 {
+			policyBytes = snapshotData[policyOff+4:]
+		}
+	}
+
 	var snap raftkvv1.SnapshotData
-	if err := proto.Unmarshal(snapshotData, &snap); err != nil {
+	if err := proto.Unmarshal(snapBytes, &snap); err != nil {
 		return fmt.Errorf("failed to unmarshal snapshot data: %w", err)
 	}
 
@@ -170,6 +211,14 @@ func (a *Applier) RestoreSnapshot(
 
 		for _, e := range entries {
 			a.eviction.Add(e.Key, 0)
+		}
+
+		if len(policyBytes) > 0 {
+			if s, ok := a.eviction.(eviction.Snapshotter); ok {
+				if err := s.UnmarshalState(policyBytes); err != nil {
+					return fmt.Errorf("failed to restore eviction policy state: %w", err)
+				}
+			}
 		}
 	}
 

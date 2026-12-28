@@ -19,3 +19,10 @@ type Policy interface {
 	// Reset clears all popularity and frequency metadata.
 	Reset()
 }
+
+// Snapshotter is an optional interface implemented by policies whose frequency
+// metadata can be persisted across snapshots.
+type Snapshotter interface {
+	MarshalState() ([]byte, error)
+	UnmarshalState(data []byte) error
+}

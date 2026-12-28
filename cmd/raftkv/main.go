@@ -93,8 +93,9 @@ func main() {
 		httpPort     = flag.Int("http-port", 8080, "Port for HTTP management and metrics")
 		dataDir      = flag.String("data-dir", "/data", "Path to persistent volume data directory")
 		policyName   = flag.String("eviction-policy", "w-tinylfu", "Eviction policy: lru, lfu, or w-tinylfu")
-		logLevel     = flag.String("log-level", "info", "Log level: debug, info, warn, error")
-		syncOnAppend = flag.Bool("sync-on-append", true, "Force fsync on every log append")
+		logLevel          = flag.String("log-level", "info", "Log level: debug, info, warn, error")
+		syncOnAppend      = flag.Bool("sync-on-append", true, "Force fsync on every log append")
+		snapshotThreshold = flag.Int("snapshot-threshold", 1000000, "Log entries between snapshots")
 	)
 	flag.Parse()
 
@@ -180,7 +181,7 @@ func main() {
 				HeartbeatTickCount:          5,
 				ElectionRandomizationFactor: 2.0,
 				MaxLogEntriesPerRequest:     100,
-				SnapshotThreshold:           100000,
+				SnapshotThreshold:           *snapshotThreshold,
 				LogCompactionMinEntries:     200,
 			},
 			FeatureFlags: raft.FeatureFlags{

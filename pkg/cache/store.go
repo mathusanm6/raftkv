@@ -214,34 +214,42 @@ func (s *Store) Entries() []*Entry {
 }
 
 // Snapshot captures a full, consistent point-in-time snapshot.
+// Only entry pointer copies and metadata reads hold RLock; protobuf struct
+// allocation runs after releasing the lock (Entry values are immutable).
 func (s *Store) Snapshot() (*raftkvv1.SnapshotData, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	entries := make([]*raftkvv1.SnapshotEntry, 0, len(s.data))
+	rawEntries := make([]*Entry, 0, len(s.data))
 	for _, e := range s.data {
-		entries = append(entries, &raftkvv1.SnapshotEntry{
+		rawEntries = append(rawEntries, e)
+	}
+	tombstoneRecords := s.tombstones.Records()
+	lastApplied := s.lastApplied
+	entryBytes := s.mem.EntryBytes()
+	s.mu.RUnlock()
+
+	entries := make([]*raftkvv1.SnapshotEntry, len(rawEntries))
+	for i, e := range rawEntries {
+		entries[i] = &raftkvv1.SnapshotEntry{
 			Key:        e.Key,
 			Value:      e.Value,
 			Version:    e.Version,
 			ApplyIndex: e.ApplyIndex,
-		})
+		}
 	}
 
-	tombstoneRecords := s.tombstones.Records()
-	tombstones := make([]*raftkvv1.SnapshotTombstone, 0, len(tombstoneRecords))
-	for _, t := range tombstoneRecords {
-		tombstones = append(tombstones, &raftkvv1.SnapshotTombstone{
+	tombstones := make([]*raftkvv1.SnapshotTombstone, len(tombstoneRecords))
+	for i, t := range tombstoneRecords {
+		tombstones[i] = &raftkvv1.SnapshotTombstone{
 			Key:     t.Key,
 			Version: t.Version,
-		})
+		}
 	}
 
 	return &raftkvv1.SnapshotData{
 		Entries:          entries,
 		Tombstones:       tombstones,
-		LastAppliedIndex: s.lastApplied,
-		AccountedBytes:   s.mem.EntryBytes(),
+		LastAppliedIndex: lastApplied,
+		AccountedBytes:   entryBytes,
 	}, nil
 }
 
