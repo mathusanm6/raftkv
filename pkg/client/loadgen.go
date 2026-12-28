@@ -87,7 +87,13 @@ func NewLoadGenerator(client *CacheAsideClient, cfg LoadGenConfig) *LoadGenerato
 
 // Run executes the open-loop workload, invoking onStats every second with window metrics.
 func (lg *LoadGenerator) Run(ctx context.Context, onStats func(PerSecondStats)) error {
+	if lg.cfg.TargetRate <= 0 {
+		return fmt.Errorf("target rate must be positive, got %d", lg.cfg.TargetRate)
+	}
 	interval := time.Second / time.Duration(lg.cfg.TargetRate)
+	if interval <= 0 {
+		interval = time.Nanosecond
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -104,6 +110,7 @@ func (lg *LoadGenerator) Run(ctx context.Context, onStats func(PerSecondStats)) 
 	}
 
 	var totalSent int64
+	var prevSent int64
 	prevMetrics := lg.client.Metrics()
 	var hr10History []float64
 
@@ -143,10 +150,13 @@ func (lg *LoadGenerator) Run(ctx context.Context, onStats func(PerSecondStats)) 
 			}
 			hr10 := sumHR / float64(len(hr10History))
 
+			deltaSent := totalSent - prevSent
+			prevSent = totalSent
+
 			stat := PerSecondStats{
 				Timestamp:          now,
 				ElapsedSeconds:     elapsedSec,
-				RequestsSent:       deltaHits + deltaMisses + deltaUpdates,
+				RequestsSent:       deltaSent,
 				Hits:               deltaHits,
 				Misses:             deltaMisses,
 				HitRatio:           hr,
@@ -177,7 +187,7 @@ func (lg *LoadGenerator) Run(ctx context.Context, onStats func(PerSecondStats)) 
 			wg.Add(1)
 			go func(k string, write bool) {
 				defer wg.Done()
-				opCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
 
 				if write {

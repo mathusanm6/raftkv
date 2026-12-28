@@ -471,3 +471,36 @@ func TestCacheAsideBoundedBackfillAndShutdown(t *testing.T) {
 		t.Fatal("expected Close to cancel in-flight backfill Set context")
 	}
 }
+
+func TestLoadGeneratorRateGuardAndSentMetric(t *testing.T) {
+	db := NewMockDB()
+	db.SetInitial(FormatKey(0), "v", 1)
+	db.SetInitial(FormatKey(1), "v", 1)
+	aside := NewCacheAsideClient(&hookCacheClient{}, db, NewStaleTracker())
+	defer aside.Close()
+
+	bad := NewLoadGenerator(aside, LoadGenConfig{TargetRate: 0, Duration: 100 * time.Millisecond, KeyCount: 2})
+	require.Error(t, bad.Run(context.Background(), nil))
+
+	lg := NewLoadGenerator(aside, LoadGenConfig{TargetRate: 20, Duration: 1100 * time.Millisecond, KeyCount: 2, Seed: 42})
+	var stats []PerSecondStats
+	require.NoError(t, lg.Run(context.Background(), func(s PerSecondStats) {
+		stats = append(stats, s)
+	}))
+	require.NotEmpty(t, stats)
+	require.Greater(t, stats[0].RequestsSent, int64(0))
+}
+
+func TestZipfGeneratorSmallN(t *testing.T) {
+	z1 := NewZipfGenerator(1, 0.9, 1)
+	for i := 0; i < 20; i++ {
+		require.Equal(t, int64(0), z1.Next())
+	}
+
+	z2 := NewZipfGenerator(2, 0.9, 1)
+	for i := 0; i < 50; i++ {
+		idx := z2.Next()
+		require.GreaterOrEqual(t, idx, int64(0))
+		require.Less(t, idx, int64(2))
+	}
+}
