@@ -139,6 +139,12 @@ func (s *Store) ApplyDelete(key string, version int64, applyIndex uint64) bool {
 // Entries are removed ONLY IF their stored version matches item.Version.
 // This prevents evicting a key that was concurrently updated to a newer version.
 func (s *Store) ApplyEvict(items []*raftkvv1.EvictItem, applyIndex uint64) int {
+	return len(s.ApplyEvictKeys(items, applyIndex))
+}
+
+// ApplyEvictKeys applies an EVICT batch and returns the keys that were actually removed
+// (those whose stored version matched item.Version).
+func (s *Store) ApplyEvictKeys(items []*raftkvv1.EvictItem, applyIndex uint64) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -146,14 +152,14 @@ func (s *Store) ApplyEvict(items []*raftkvv1.EvictItem, applyIndex uint64) int {
 		s.lastApplied = applyIndex
 	}
 
-	evicted := 0
+	var evicted []string
 	for _, item := range items {
 		if existing, ok := s.data[item.Key]; ok {
 			if existing.Version == item.Version {
 				bytes := EntryAccountedBytes(existing.Key, existing.Value)
 				delete(s.data, item.Key)
 				s.mem.AddEntryBytes(-bytes)
-				evicted++
+				evicted = append(evicted, item.Key)
 			}
 		}
 	}

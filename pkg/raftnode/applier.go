@@ -93,11 +93,11 @@ func (a *Applier) Apply(_ context.Context, index types.Index, command []byte) (a
 			}
 
 		case *raftkvv1.RaftCommand_Evict:
-			evictedCount := a.store.ApplyEvict(p.Evict.Items, applyIdx)
-			applied = evictedCount > 0
+			evictedKeys := a.store.ApplyEvictKeys(p.Evict.Items, applyIdx)
+			applied = len(evictedKeys) > 0
 			if a.eviction != nil {
-				for _, item := range p.Evict.Items {
-					a.eviction.Remove(item.Key)
+				for _, key := range evictedKeys {
+					a.eviction.Remove(key)
 				}
 			}
 

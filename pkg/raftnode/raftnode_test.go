@@ -178,3 +178,44 @@ func TestProposalManagerHardAndSoftLimits(t *testing.T) {
 	err := pm.ProposeSet(ctx, "k1", "v1", 1)
 	require.ErrorIs(t, err, ErrResourceExhausted, "Hard limit must reject SET proposals before consensus")
 }
+
+func TestApplierEvictVersionMismatchPreservesEvictionTracking(t *testing.T) {
+	store := cache.NewStore()
+	lru := eviction.NewLRU()
+	applier := NewApplier(store, lru)
+	ctx := context.Background()
+
+	apply := func(idx types.Index, cmd *raftkvv1.RaftCommand) {
+		data, err := proto.Marshal(cmd)
+		require.NoError(t, err)
+		_, err = applier.Apply(ctx, idx, data)
+		require.NoError(t, err)
+	}
+
+	apply(1, &raftkvv1.RaftCommand{
+		CommandId: "s1",
+		Payload: &raftkvv1.RaftCommand_Set{
+			Set: &raftkvv1.SetCommand{Key: "k1", Value: "v1", Version: 1},
+		},
+	})
+	apply(2, &raftkvv1.RaftCommand{
+		CommandId: "s2",
+		Payload: &raftkvv1.RaftCommand_Set{
+			Set: &raftkvv1.SetCommand{Key: "k1", Value: "v2", Version: 2},
+		},
+	})
+	apply(3, &raftkvv1.RaftCommand{
+		CommandId: "e1",
+		Payload: &raftkvv1.RaftCommand_Evict{
+			Evict: &raftkvv1.EvictBatchCommand{
+				Items: []*raftkvv1.EvictItem{{Key: "k1", Version: 1}},
+			},
+		},
+	})
+
+	val, ver, found := store.Get("k1")
+	require.True(t, found)
+	require.Equal(t, "v2", val)
+	require.Equal(t, int64(2), ver)
+	require.Equal(t, 1, lru.Len(), "version-mismatched evict must keep k1 tracked in eviction policy")
+}
