@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jathurchan/raft/raft"
 	"github.com/mathusanm6/raftkv/pkg/cache"
 )
+
+const maxReadBatchTimeout = 2 * time.Second
 
 // ReadRequest encapsulates a client read query awaiting linearizable verification.
 type ReadRequest struct {
@@ -42,17 +45,32 @@ type ReadIndexCoalescer struct {
 	activeRound   []*ReadRequest
 	nextRound     []*ReadRequest
 	roundInFlight bool
+	activeCancel  context.CancelFunc
 
-	stopCh chan struct{}
+	closed     bool
+	stopOnce   sync.Once
+	stopCh     chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
 }
 
 // NewReadIndexCoalescer creates a new ReadIndexCoalescer.
 func NewReadIndexCoalescer(node raft.Raft, store *cache.Store, policy AccessRecorder) *ReadIndexCoalescer {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &ReadIndexCoalescer{
-		node:     node,
-		store:    store,
-		eviction: policy,
-		stopCh:   make(chan struct{}),
+		node:       node,
+		store:      store,
+		eviction:   policy,
+		stopCh:     make(chan struct{}),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+	}
+}
+
+func replyNonBlocking(ch chan ReadResponse, resp ReadResponse) {
+	select {
+	case ch <- resp:
+	default:
 	}
 }
 
@@ -66,6 +84,10 @@ func (c *ReadIndexCoalescer) Read(ctx context.Context, key string) (string, int6
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return "", 0, false, errors.New("read coalescer shut down")
+	}
 	// Next-round joining: If a round is currently in flight, join nextRound.
 	if c.roundInFlight {
 		c.nextRound = append(c.nextRound, req)
@@ -121,45 +143,104 @@ func (c *ReadIndexCoalescer) executeRound() {
 }
 
 func (c *ReadIndexCoalescer) processBatch(requests []*ReadRequest) {
-	// Create a context bounded by the earliest deadline among valid requests
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	active := make([]*ReadRequest, 0, len(requests))
+	capDeadline := time.Now().Add(maxReadBatchTimeout)
+	var maxDeadline time.Time
+	hasAllDeadlines := true
+
+	for _, req := range requests {
+		if err := req.Ctx.Err(); err != nil {
+			replyNonBlocking(req.ReplyCh, ReadResponse{Err: err})
+			continue
+		}
+		active = append(active, req)
+		if dl, ok := req.Ctx.Deadline(); ok {
+			if maxDeadline.IsZero() || dl.After(maxDeadline) {
+				maxDeadline = dl
+			}
+		} else {
+			hasAllDeadlines = false
+		}
+	}
+
+	if len(active) == 0 {
+		return
+	}
+
+	batchDeadline := capDeadline
+	if hasAllDeadlines && !maxDeadline.IsZero() && maxDeadline.Before(capDeadline) {
+		batchDeadline = maxDeadline
+	}
+
+	ctx, cancel := context.WithDeadline(c.stopCtx, batchDeadline)
+	c.mu.Lock()
+	c.activeCancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.activeCancel = nil
+		c.mu.Unlock()
+		cancel()
+	}()
+
+	// Cancel the batch early if every active caller cancels while ReadIndex or
+	// LastApplied polling is still waiting, avoiding head-of-line blocking.
+	var remaining atomic.Int64
+	remaining.Store(int64(len(active)))
+	for _, req := range active {
+		if req.Ctx.Done() == nil {
+			continue
+		}
+		go func(done <-chan struct{}) {
+			select {
+			case <-ctx.Done():
+			case <-done:
+				if remaining.Add(-1) == 0 {
+					cancel()
+				}
+			}
+		}(req.Ctx.Done())
+	}
 
 	commitIndex, err := c.node.ReadIndex(ctx)
 	if err != nil {
-		for _, req := range requests {
-			req.ReplyCh <- ReadResponse{Err: err}
+		for _, req := range active {
+			replyNonBlocking(req.ReplyCh, ReadResponse{Err: err})
 		}
 		return
 	}
 
 	// Wait until local state reaches commitIndex: Status().LastApplied >= commitIndex
 	targetIndex := uint64(commitIndex)
-	for {
-		status := c.node.Status()
-		if uint64(status.LastApplied) >= targetIndex {
-			break
-		}
+	if uint64(c.node.Status().LastApplied) < targetIndex {
+		ticker := time.NewTicker(1 * time.Millisecond)
+		defer ticker.Stop()
 
-		select {
-		case <-ctx.Done():
-			for _, req := range requests {
-				req.ReplyCh <- ReadResponse{Err: ctx.Err()}
+		for {
+			if uint64(c.node.Status().LastApplied) >= targetIndex {
+				break
 			}
-			return
-		case <-c.stopCh:
-			for _, req := range requests {
-				req.ReplyCh <- ReadResponse{Err: errors.New("read coalescer stopped")}
+
+			select {
+			case <-ctx.Done():
+				for _, req := range active {
+					replyNonBlocking(req.ReplyCh, ReadResponse{Err: ctx.Err()})
+				}
+				return
+			case <-c.stopCh:
+				for _, req := range active {
+					replyNonBlocking(req.ReplyCh, ReadResponse{Err: errors.New("read coalescer stopped")})
+				}
+				return
+			case <-ticker.C:
 			}
-			return
-		case <-time.After(1 * time.Millisecond):
 		}
 	}
 
 	// Serve all requests from local cache store
-	for _, req := range requests {
+	for _, req := range active {
 		if req.Ctx.Err() != nil {
-			req.ReplyCh <- ReadResponse{Err: req.Ctx.Err()}
+			replyNonBlocking(req.ReplyCh, ReadResponse{Err: req.Ctx.Err()})
 			continue
 		}
 
@@ -168,33 +249,44 @@ func (c *ReadIndexCoalescer) processBatch(requests []*ReadRequest) {
 			c.eviction.RecordAccess(req.Key)
 		}
 
-		req.ReplyCh <- ReadResponse{
+		replyNonBlocking(req.ReplyCh, ReadResponse{
 			Value:   val,
 			Version: ver,
 			Found:   found,
 			Err:     nil,
-		}
+		})
 	}
 }
 
-// AbortAll cancels any queued requests.
+// AbortAll cancels any queued and in-flight requests.
 func (c *ReadIndexCoalescer) AbortAll(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.activeCancel != nil {
+		c.activeCancel()
+	}
+
 	for _, req := range c.activeRound {
-		req.ReplyCh <- ReadResponse{Err: err}
+		replyNonBlocking(req.ReplyCh, ReadResponse{Err: err})
 	}
 	c.activeRound = nil
 
 	for _, req := range c.nextRound {
-		req.ReplyCh <- ReadResponse{Err: err}
+		replyNonBlocking(req.ReplyCh, ReadResponse{Err: err})
 	}
 	c.nextRound = nil
 }
 
 // Stop shuts down the coalescer.
 func (c *ReadIndexCoalescer) Stop() {
-	close(c.stopCh)
-	c.AbortAll(errors.New("coalescer stopped"))
+	c.stopOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.stopCancel()
+		close(c.stopCh)
+		c.mu.Unlock()
+
+		c.AbortAll(errors.New("coalescer stopped"))
+	})
 }

@@ -353,3 +353,67 @@ func TestProposalManagerConcurrentHardLimitNoOversubscribe(t *testing.T) {
 	require.Equal(t, 1, gotProposals, "at most 1 concurrent SET should pass hard limit")
 	require.Equal(t, callers-1, exhausted)
 }
+
+func TestReadIndexCoalescerCancelsPromptlyOnCallerDeadline(t *testing.T) {
+	store := cache.NewStore()
+	readCanceled := make(chan struct{}, 1)
+	node := &mockRaftNode{
+		isLeader:    true,
+		commitIndex: 10,
+		lastApplied: 10,
+		readIndexFn: func(ctx context.Context) (types.Index, error) {
+			<-ctx.Done()
+			select {
+			case readCanceled <- struct{}{}:
+			default:
+			}
+			return 0, ctx.Err()
+		},
+	}
+
+	coalescer := NewReadIndexCoalescer(node, store, nil)
+	defer coalescer.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, _, _, err := coalescer.Read(ctx, "k1")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	select {
+	case <-readCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected ReadIndex batch context to cancel promptly with caller deadline")
+	}
+	require.Less(t, time.Since(start), 500*time.Millisecond)
+}
+
+func TestReadIndexCoalescerDoubleStopAndPostStopRead(t *testing.T) {
+	store := cache.NewStore()
+	readIndexCalled := make(chan struct{}, 1)
+	node := &mockRaftNode{
+		isLeader:    true,
+		commitIndex: 1,
+		lastApplied: 1,
+		readIndexFn: func(ctx context.Context) (types.Index, error) {
+			readIndexCalled <- struct{}{}
+			return 1, nil
+		},
+	}
+
+	coalescer := NewReadIndexCoalescer(node, store, nil)
+	require.NotPanics(t, func() {
+		coalescer.Stop()
+		coalescer.Stop()
+	})
+
+	_, _, _, err := coalescer.Read(context.Background(), "k1")
+	require.Error(t, err)
+
+	select {
+	case <-readIndexCalled:
+		t.Fatal("Read after Stop must not call ReadIndex")
+	default:
+	}
+}
